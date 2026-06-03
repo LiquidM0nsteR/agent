@@ -19,7 +19,6 @@ import argparse
 import base64
 import json
 import logging
-import re
 import sys
 import time
 from dataclasses import asdict, dataclass, field
@@ -65,7 +64,7 @@ SCGPT_AVAILABLE = True
 logger = logging.getLogger(__name__)
 
 TOOL_NAME = "single_cell_analysis"
-DEFAULT_MODEL_DIR = PROJECT_ROOT / "models" / "scgpt_cls"
+DEFAULT_MODEL_DIR = PROJECT_ROOT / "models" / "scgpt_cls_2"
 DEFAULT_N_HVG = 1200
 DEFAULT_N_BINS = 51
 DEFAULT_BATCH_SIZE = 128
@@ -73,6 +72,7 @@ DEFAULT_STR_BATCH = "str_batch"
 DEFAULT_GENE_CORR_THR = 0.3
 DEFAULT_GENE_CORR_TOPK = 10
 DEFAULT_CONTEXT_LENGTH = DEFAULT_N_HVG
+DEFAULT_CLUSTER_RESOLUTION = 1.0
 GENE_ID_PATH = PROJECT_ROOT / "data" / "gene_id.txt"
 
 _COMMON_TOOL_RESULT_KEYS = {
@@ -106,6 +106,7 @@ class SCParams:
     context_length: int = DEFAULT_CONTEXT_LENGTH
     n_hvg: int = DEFAULT_N_HVG
     n_bins: int = DEFAULT_N_BINS
+    cluster_resolution: float = DEFAULT_CLUSTER_RESOLUTION
     str_batch: str = DEFAULT_STR_BATCH
     batch_size: int = DEFAULT_BATCH_SIZE
     gene_corr_thr: float = DEFAULT_GENE_CORR_THR
@@ -136,6 +137,7 @@ class SCParams:
             context_length=max(100, int(self.context_length or DEFAULT_CONTEXT_LENGTH)),
             n_hvg=max(100, int(self.n_hvg or DEFAULT_N_HVG)),
             n_bins=max(2, int(self.n_bins or DEFAULT_N_BINS)),
+            cluster_resolution=max(0.01, float(self.cluster_resolution or DEFAULT_CLUSTER_RESOLUTION)),
             str_batch=str(self.str_batch or DEFAULT_STR_BATCH).strip() or DEFAULT_STR_BATCH,
             batch_size=max(1, int(self.batch_size or DEFAULT_BATCH_SIZE)),
             gene_corr_thr=min(1.0, max(0.0, float(self.gene_corr_thr or DEFAULT_GENE_CORR_THR))),
@@ -271,79 +273,45 @@ def _resolve_path(path_text: str) -> Path:
     return candidates[0]
 
 
-def _strip_code_fence(payload: str) -> str:
-    text = str(payload or "").strip()
-    if text.startswith("```"):
-        text = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", text)
-        text = re.sub(r"\s*```$", "", text)
-    return text.strip()
-
 
 def resolve_params_from_text(user_text: str, workspace_settings: dict[str, Any] | None = None) -> SCParams:
     del user_text
     settings = dict(workspace_settings or {})
     model_dir = str(settings.get("single_cell_model_dir") or DEFAULT_MODEL_DIR)
+    gene_items = settings.get("single_cell_gene_list") or []
+    gene_list = [str(item) for item in gene_items] if isinstance(gene_items, list) else []
     return SCParams(
-        need_batch_correction=False,
-        need_gene_corr=False,
-        gene_list=[],
+        need_batch_correction=bool(settings.get("single_cell_need_batch_correction", False)),
+        need_gene_corr=bool(settings.get("single_cell_need_gene_corr", False)),
+        deep_analysis=bool(settings.get("single_cell_deep_analysis", False)),
+        gene_list=gene_list,
         n_hvg=int(settings.get("single_cell_n_hvg") or DEFAULT_N_HVG),
         n_bins=int(settings.get("single_cell_n_bins") or DEFAULT_N_BINS),
+        cluster_resolution=float(settings.get("single_cell_cluster_resolution") or DEFAULT_CLUSTER_RESOLUTION),
         str_batch=str(settings.get("single_cell_batch_key") or DEFAULT_STR_BATCH),
         batch_size=int(settings.get("single_cell_batch_size") or DEFAULT_BATCH_SIZE),
-        gene_corr_thr=DEFAULT_GENE_CORR_THR,
-        gene_corr_topk=DEFAULT_GENE_CORR_TOPK,
+        gene_corr_thr=float(settings.get("single_cell_gene_corr_thr") or DEFAULT_GENE_CORR_THR),
+        gene_corr_topk=int(settings.get("single_cell_gene_corr_topk") or DEFAULT_GENE_CORR_TOPK),
         model_dir_cls=model_dir,
         seed=int(settings.get("single_cell_seed") or 0),
         amp=bool(settings.get("single_cell_amp", True)),
     ).normalized()
 
 
-def resolve_params_with_llm(user_text: str, workspace_settings: dict[str, Any] | None = None, h5ad_path: str = "") -> SCParams:
-    from ..prompts import build_sc_params_prompt
-    from .LLM import GenerationConfig, chat
-
+def resolve_params_from_settings(workspace_settings: dict[str, Any] | None = None, h5ad_path: str = "") -> SCParams:
     settings = dict(workspace_settings or {})
-    gene_catalog = GENE_ID_PATH.read_text(encoding="utf-8", errors="ignore") if GENE_ID_PATH.exists() else ""
-    prompt = build_sc_params_prompt(
-        user_text=user_text,
-        h5ad_path=h5ad_path,
-        workspace_settings=settings,
-        gene_catalog=gene_catalog,
-        default_context_length=DEFAULT_CONTEXT_LENGTH,
-        default_n_hvg=DEFAULT_N_HVG,
-        default_gene_corr_thr=DEFAULT_GENE_CORR_THR,
-        default_gene_corr_topk=DEFAULT_GENE_CORR_TOPK,
-    )
-    output = chat(prompt=prompt, gen_config=GenerationConfig(max_new_tokens=768, temperature=0, top_p=1.0, do_sample=False))
-    raw = _strip_code_fence(output)
-    start, end = raw.find("{"), raw.rfind("}")
-    if start >= 0 and end > start:
-        raw = raw[start : end + 1]
-    payload = json.loads(raw)
-    if not isinstance(payload, dict):
-        raise ValueError("configure_sc_analysis arguments must be a JSON object.")
-    context_length = int(payload.get("context_length") or settings.get("single_cell_context_length") or DEFAULT_CONTEXT_LENGTH)
-    n_hvg = int(payload.get("n_hvg") or settings.get("single_cell_n_hvg") or context_length)
-    need_gene_corr = bool(payload.get("need_gene_corr"))
-    gene_list = [str(item) for item in (payload.get("gene_list") or [])] if need_gene_corr else []
-    return SCParams(
-        h5ad_path=str(payload.get("h5ad_path") or h5ad_path or ""),
-        need_batch_correction=bool(payload.get("need_batch_correction")),
-        need_gene_corr=need_gene_corr,
-        deep_analysis=bool(payload.get("deep_analysis")),
-        gene_list=gene_list,
-        context_length=context_length,
-        n_hvg=n_hvg,
-        n_bins=int(settings.get("single_cell_n_bins") or DEFAULT_N_BINS),
-        str_batch=str(payload.get("str_batch") or settings.get("single_cell_batch_key") or "sample"),
-        batch_size=int(settings.get("single_cell_batch_size") or DEFAULT_BATCH_SIZE),
-        gene_corr_thr=float(payload.get("gene_corr_thr") or DEFAULT_GENE_CORR_THR),
-        gene_corr_topk=int(payload.get("gene_corr_topk") or DEFAULT_GENE_CORR_TOPK),
-        model_dir_cls=str(settings.get("single_cell_model_dir") or DEFAULT_MODEL_DIR),
-        seed=int(settings.get("single_cell_seed") or 0),
-        amp=bool(settings.get("single_cell_amp", True)),
-    ).normalized()
+    params = resolve_params_from_text("", settings)
+    payload = asdict(params)
+    payload["h5ad_path"] = str(h5ad_path or "")
+    payload["context_length"] = int(settings.get("single_cell_context_length") or payload["context_length"])
+    payload["n_hvg"] = int(settings.get("single_cell_n_hvg") or payload["n_hvg"])
+    payload["cluster_resolution"] = float(settings.get("single_cell_cluster_resolution") or payload["cluster_resolution"])
+    payload["str_batch"] = str(settings.get("single_cell_batch_key") or payload["str_batch"])
+    payload["batch_size"] = int(settings.get("single_cell_batch_size") or payload["batch_size"])
+    payload["model_dir_cls"] = str(settings.get("single_cell_model_dir") or payload["model_dir_cls"])
+    payload["seed"] = int(settings.get("single_cell_seed") or payload["seed"])
+    payload["amp"] = bool(settings.get("single_cell_amp", payload["amp"]))
+    return SCParams(**payload).normalized()
 
 
 # -----------------------------------------------------------------------------
@@ -434,6 +402,7 @@ def build_cls_model_from_dir(model_dir: Path, vocab: Any, n_cls: int, pad_token:
         ecs_threshold=model_args.get("ecs_thres", 0.8),
         explicit_zero_prob=model_args.get("explicit_zero_prob", False),
         pre_norm=model_args.get("pre_norm", False),
+        kv_mask=model_args.get("kv_mask", True),
         gated_attn=model_args.get("gated_attn", True),
         CLS=True,
         use_fast_transformer=use_fast_transformer,
@@ -508,6 +477,7 @@ def run_celltype_classification_in_memory(
     save_dir: Path,
     model_dir_cls: str,
     n_hvg: int,
+    context_length: int,
     n_bins: int,
     batch_size: int,
     amp: bool,
@@ -524,6 +494,8 @@ def run_celltype_classification_in_memory(
         raise FileNotFoundError(f"model_dir_cls lacks required files: {model_dir}")
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    gene_context_length = max(1, int(context_length or n_hvg or DEFAULT_CONTEXT_LENGTH))
+    input_length = gene_context_length + 1
     pad_token = "<pad>"
     pad_value = -2
 
@@ -553,7 +525,7 @@ def run_celltype_classification_in_memory(
     tokenized = tokenize_and_pad_batch(
         counts,
         gene_ids_arr,
-        max_len=n_hvg + 1,
+        max_len=input_length,
         vocab=vocab,
         pad_token=pad_token,
         pad_value=pad_value,
@@ -582,6 +554,8 @@ def run_celltype_classification_in_memory(
         "n_cls": int(n_cls),
         "device": str(device),
         "model_dir": str(model_dir),
+        "input_length": int(input_length),
+        "max_gene_tokens": int(gene_context_length),
     }
 
 
@@ -706,6 +680,7 @@ def compute_gene_corr(
         ecs_threshold=model_args.get("ecs_thres", 0.8),
         explicit_zero_prob=model_args.get("explicit_zero_prob", False),
         pre_norm=model_args.get("pre_norm", False),
+        kv_mask=model_args.get("kv_mask", True),
         gated_attn=model_args.get("gated_attn", True),
         CLS=True,
         use_fast_transformer=use_fast_transformer,
@@ -868,7 +843,9 @@ def build_pdf_report(
         f"mode: {result_payload.get('mode')}",
         f"model_dir: {params.model_dir_cls}",
         f"n_hvg: {params.n_hvg}",
+        f"cluster_resolution: {params.cluster_resolution}",
         f"context_length: {params.context_length}",
+        f"input_length: {result_payload.get('input_length', params.context_length)}",
         f"n_bins: {params.n_bins}",
         f"runtime_device: {runtime.get('device', 'unknown')}",
         f"cuda_available: {runtime.get('torch_cuda_available')}",
@@ -876,6 +853,8 @@ def build_pdf_report(
         f"need_batch_correction: {params.need_batch_correction}",
         f"used_batch_correction: {result_payload.get('used_batch_correction')}",
         f"batch_correction_method: {result_payload.get('batch_correction_method') or '(none)'}",
+        f"cluster_key: {result_payload.get('cluster_key')}",
+        f"cluster_count: {result_payload.get('cluster_count')}",
         f"need_gene_corr: {params.need_gene_corr}",
         f"deep_analysis: {params.deep_analysis}",
         f"gene_list: {', '.join(params.gene_list) if params.gene_list else '(none)'}",
@@ -891,6 +870,7 @@ def build_pdf_report(
             ("qc_png", "Quality Control Summary"),
             ("umap_batch_before_png", "UMAP by Batch Before Correction"),
             ("umap_celltype_png", "UMAP by Predicted Cell Type"),
+            ("umap_cluster_png", "UMAP by Leiden Cluster"),
             ("umap_batch_png", "UMAP by Batch"),
             ("gene_corr_png", "Gene Correlation Network"),
         ]
@@ -911,6 +891,10 @@ def build_report_context_text(*, user_text: str, input_h5ad: Path, params: SCPar
         f"Genes: {result_payload.get('n_genes')}",
         f"Mode: {result_payload.get('mode')}",
         f"Model dir: {params.model_dir_cls}",
+        f"Input length: {result_payload.get('input_length', params.context_length)}",
+        f"Cluster key: {result_payload.get('cluster_key')}",
+        f"Cluster count: {result_payload.get('cluster_count')}",
+        f"Cluster resolution: {params.cluster_resolution}",
         f"Runtime device: {runtime.get('device', 'unknown')}",
         f"Batch correction requested: {params.need_batch_correction}",
         f"Batch correction used: {result_payload.get('used_batch_correction')}",
@@ -984,6 +968,7 @@ def analyze_h5ad_to_pdf(
             save_dir=outdir / "classification",
             model_dir_cls=params.model_dir_cls,
             n_hvg=params.n_hvg,
+            context_length=params.context_length,
             n_bins=params.n_bins,
             batch_size=params.batch_size,
             amp=params.amp,
@@ -1031,6 +1016,17 @@ def analyze_h5ad_to_pdf(
     umap_celltype_png = outdir / "umap_pred_celltype.png"
     save_umap_png(original, umap_celltype_png, color="pred_celltype", title="UMAP (predicted cell type)")
 
+    cluster_key = "leiden"
+    sc.tl.leiden(original, resolution=params.cluster_resolution, key_added=cluster_key, random_state=params.seed)
+    cluster_count = int(original.obs[cluster_key].nunique())
+    umap_cluster_png = outdir / "umap_leiden.png"
+    save_umap_png(
+        original,
+        umap_cluster_png,
+        color=cluster_key,
+        title=f"UMAP (Leiden clusters, resolution={params.cluster_resolution:g})",
+    )
+
     umap_batch_png: Path | None = None
     if has_batch:
         umap_batch_png = outdir / "umap_batch.png"
@@ -1076,9 +1072,14 @@ def analyze_h5ad_to_pdf(
         "batch_key": params.str_batch,
         "need_gene_corr": params.need_gene_corr,
         "deep_analysis": params.deep_analysis,
+        "cluster_key": cluster_key,
+        "cluster_count": cluster_count,
+        "cluster_resolution": params.cluster_resolution,
         "target_genes_for_corr": target_genes_for_corr,
         "genes_used_for_corr": genes_used,
         "context_length": params.context_length,
+        "input_length": int(cls_result.get("input_length", params.context_length + 1)) if used_model else int(params.context_length + 1),
+        "max_gene_tokens": int(cls_result.get("max_gene_tokens", params.context_length)) if used_model else int(params.context_length),
         "n_hvg": params.n_hvg,
         "gene_corr_thr": params.gene_corr_thr,
         "gene_corr_topk": params.gene_corr_topk,
@@ -1095,9 +1096,14 @@ def analyze_h5ad_to_pdf(
         "batch_key": params.str_batch,
         "need_gene_corr": params.need_gene_corr,
         "deep_analysis": params.deep_analysis,
+        "cluster_key": cluster_key,
+        "cluster_count": cluster_count,
+        "cluster_resolution": float(params.cluster_resolution),
         "target_genes_for_corr": target_genes_for_corr,
         "genes_used_for_corr": genes_used,
         "context_length": int(params.context_length),
+        "input_length": int(cls_result.get("input_length", params.context_length + 1)) if used_model else int(params.context_length + 1),
+        "max_gene_tokens": int(cls_result.get("max_gene_tokens", params.context_length)) if used_model else int(params.context_length),
         "n_cells": int(original.n_obs),
         "n_genes": int(original.n_vars),
         "n_hvg": int(params.n_hvg),
@@ -1106,6 +1112,7 @@ def analyze_h5ad_to_pdf(
         "qc_png": str(qc_png) if qc_png.exists() else None,
         "umap_batch_before_png": str(umap_batch_before_png) if umap_batch_before_png else None,
         "umap_celltype_png": str(umap_celltype_png),
+        "umap_cluster_png": str(umap_cluster_png),
         "umap_batch_png": str(umap_batch_png) if umap_batch_png else None,
         "gene_corr_png": str(gene_corr_png) if gene_corr_png else None,
         "result_h5ad": str(result_h5ad),
@@ -1147,15 +1154,15 @@ def run_sc_analysis_query(agent_input: Any) -> dict[str, Any]:
 
     supplied_h5ad = str(_get_attr(agent_input, "h5ad_path", "") or "")
     try:
-        params = resolve_params_with_llm(user_text, workspace_settings, supplied_h5ad).normalized()
+        params = resolve_params_from_settings(workspace_settings, supplied_h5ad).normalized()
     except Exception as exc:
         return _build_tool_result(
             status="error",
             query=user_text,
-            message=f"Single-cell parameter function call failed: {exc}",
+            message=f"Single-cell parameter resolution failed: {exc}",
             evidence_status="not_applicable",
             metrics={"tool_ms": round((time.perf_counter() - started_at) * 1000, 2)},
-            meta={"function_call_name": "configure_sc_analysis", "function_call_llm_count": 1},
+            meta={"parameter_source": "workspace_settings"},
         )
 
     asset = _find_h5ad_asset(agent_input)
@@ -1167,7 +1174,7 @@ def run_sc_analysis_query(agent_input: Any) -> dict[str, Any]:
             message="Single-cell analysis requires an h5ad attachment.",
             evidence_status="not_applicable",
             metrics={"tool_ms": round((time.perf_counter() - started_at) * 1000, 2)},
-            meta={"function_call_name": "configure_sc_analysis", "function_call_arguments": asdict(params), "function_call_llm_count": 1},
+            meta={"parameter_source": "workspace_settings", "analysis_parameters": asdict(params)},
         )
 
     h5ad_path = _resolve_path(h5ad_text)
@@ -1178,7 +1185,7 @@ def run_sc_analysis_query(agent_input: Any) -> dict[str, Any]:
             message=f"h5ad file not found: {h5ad_path}",
             evidence_status="not_applicable",
             metrics={"tool_ms": round((time.perf_counter() - started_at) * 1000, 2)},
-            meta={"input_h5ad": str(h5ad_path), "function_call_name": "configure_sc_analysis", "function_call_arguments": asdict(params), "function_call_llm_count": 1},
+            meta={"input_h5ad": str(h5ad_path), "parameter_source": "workspace_settings", "analysis_parameters": asdict(params)},
         )
 
     run_root = _session_root(user_id, session_id) / "artifacts" / "single_cell_analysis"
@@ -1199,7 +1206,7 @@ def run_sc_analysis_query(agent_input: Any) -> dict[str, Any]:
             message=f"Single-cell analysis failed: {exc}",
             evidence_status="not_applicable",
             metrics={"tool_ms": round((time.perf_counter() - started_at) * 1000, 2)},
-            meta={"input_h5ad": str(h5ad_path), "function_call_name": "configure_sc_analysis", "function_call_arguments": asdict(params), "function_call_llm_count": 1},
+            meta={"input_h5ad": str(h5ad_path), "parameter_source": "workspace_settings", "analysis_parameters": asdict(params)},
         )
 
     pdf_path = Path(raw_result["pdf_report"])
@@ -1244,9 +1251,8 @@ def run_sc_analysis_query(agent_input: Any) -> dict[str, Any]:
         meta={
             "input_h5ad": str(h5ad_path),
             "runner": "backend.tools.SC.run_sc_analysis_query",
-            "function_call_name": "configure_sc_analysis",
-            "function_call_arguments": asdict(params),
-            "function_call_llm_count": 1,
+            "parameter_source": "workspace_settings",
+            "analysis_parameters": asdict(params),
             "deep_analysis": params.deep_analysis,
             "need_batch_correction": params.need_batch_correction,
             "need_gene_corr": params.need_gene_corr,
@@ -1261,9 +1267,6 @@ def run_sc_analysis_query(agent_input: Any) -> dict[str, Any]:
     )
 
 
-run_single_cell_analysis = run_sc_analysis_query
-run_sc_analysis = run_sc_analysis_query
-
 
 # -----------------------------------------------------------------------------
 # Direct CLI: python -m backend.tools.SC --h5ad xxx.h5ad
@@ -1276,6 +1279,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--outdir", default="", help="Output directory; default: data/manual_sc_runs/<timestamp>")
     parser.add_argument("--text", default="", help="Optional user request text")
     parser.add_argument("--model_dir_cls", default=str(DEFAULT_MODEL_DIR))
+    parser.add_argument("--context_length", type=int, default=DEFAULT_CONTEXT_LENGTH)
     parser.add_argument("--n_hvg", type=int, default=DEFAULT_N_HVG)
     parser.add_argument("--batch_size", type=int, default=DEFAULT_BATCH_SIZE)
     parser.add_argument("--need_gene_corr", action="store_true")
@@ -1296,6 +1300,7 @@ def main() -> None:
     params = SCParams(
         need_gene_corr=bool(args.need_gene_corr),
         gene_list=[str(item) for item in gene_list],
+        context_length=args.context_length,
         n_hvg=args.n_hvg,
         batch_size=args.batch_size,
         model_dir_cls=args.model_dir_cls,

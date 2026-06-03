@@ -2,6 +2,8 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
+import MessageContent from './components/MessageContent.vue'
+
 import {
   buildRouteTraceModel,
   consumeEventStream,
@@ -151,94 +153,6 @@ function formatAttachmentLabel(file) {
   return `${FILE_KIND_LABELS[kind] || '文件'} | ${file.name} (${formatFileSize(file.sizeBytes ?? file.size ?? 0)})`
 }
 
-function splitAnswerParagraphs(text) {
-  const normalized = String(text || '').trim()
-  if (!normalized) {
-    return ['未返回结构化结果。']
-  }
-  const parts = normalized
-    .split(/\n{2,}/)
-    .map((item) => item.trim())
-    .filter(Boolean)
-  return parts.length ? parts : [normalized]
-}
-
-const URL_PATTERN_SOURCE = 'https?:\\/\\/[^\\s<>"\']+'
-const TRAILING_URL_PUNCTUATION = /[),.，。；;:：!?！？\]}]+$/
-
-function splitUrlToken(rawUrl) {
-  const value = String(rawUrl || '')
-  const trailing = value.match(TRAILING_URL_PUNCTUATION)?.[0] || ''
-  return {
-    url: trailing ? value.slice(0, -trailing.length) : value,
-    trailing,
-  }
-}
-
-function linkifyText(text) {
-  const value = String(text || '')
-  const segments = []
-  let lastIndex = 0
-  const urlPattern = new RegExp(URL_PATTERN_SOURCE, 'gi')
-
-  value.replace(urlPattern, (match, offset) => {
-    if (offset > lastIndex) {
-      segments.push({ type: 'text', text: value.slice(lastIndex, offset) })
-    }
-
-    const { url, trailing } = splitUrlToken(match)
-    if (url) {
-      segments.push({ type: 'link', text: url, href: url })
-    }
-    if (trailing) {
-      segments.push({ type: 'text', text: trailing })
-    }
-
-    lastIndex = offset + match.length
-    return match
-  })
-
-  if (lastIndex < value.length) {
-    segments.push({ type: 'text', text: value.slice(lastIndex) })
-  }
-
-  return segments.length ? segments : [{ type: 'text', text: value }]
-}
-
-function splitLinkedReferenceLines(text) {
-  const normalized = String(text || '').trim()
-  if (!normalized) {
-    return [{ text: '未返回结构化结果。', segments: linkifyText('未返回结构化结果。') }]
-  }
-
-  return normalized
-    .split(/\n+/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((line) => ({
-      text: line,
-      segments: linkifyText(line),
-    }))
-}
-
-function formatAnswerBlocks(text) {
-  return splitAnswerParagraphs(text).map((paragraph) => {
-    const hasLink = new RegExp(URL_PATTERN_SOURCE, 'i').test(paragraph)
-    if (!hasLink) {
-      return {
-        type: 'paragraph',
-        text: paragraph,
-        lines: [],
-      }
-    }
-    return {
-      type: 'references',
-      text: paragraph,
-      lines: splitLinkedReferenceLines(paragraph),
-    }
-  })
-}
-
 function prettyJson(value) {
   if (typeof value === 'string') {
     return value
@@ -374,6 +288,7 @@ function createUserMessage(content, attachments = [], createdAt = '') {
     loading: false,
     streamedAnswer: '',
     routeLlmOutput: '',
+    metrics: null,
   }
 }
 
@@ -391,6 +306,7 @@ function createAssistantMessage(content = '正在生成回复...') {
     loading: true,
     streamedAnswer: '',
     routeLlmOutput: '',
+    metrics: createEmptyMessageMetrics(window.performance?.now?.() ?? Date.now()),
   }
 }
 
@@ -408,6 +324,111 @@ function scrollChatToBottom() {
       chatBodyRef.value.scrollTop = chatBodyRef.value.scrollHeight
     }
   })
+}
+
+function createEmptyMessageMetrics(clientStartedAtMs = null) {
+  return {
+    latency: {},
+    tokenUsage: { available: false },
+    tokenRecords: [],
+    llmCallCount: 0,
+    clientStartedAtMs,
+  }
+}
+
+function normalizeMessageMetrics(rawMetrics, clientStartedAtMs = null, clientEndedAtMs = null) {
+  const source = rawMetrics && typeof rawMetrics === 'object' ? rawMetrics : {}
+  const latency = source.latency && typeof source.latency === 'object' ? source.latency : {}
+  const tokenUsage = source.token_usage || source.tokenUsage || {}
+  const normalized = createEmptyMessageMetrics(clientStartedAtMs)
+  normalized.latency = {
+    serverTotalMs: Number(latency.server_total_ms ?? latency.serverTotalMs),
+    agentExecutionMs: Number(latency.agent_execution_ms ?? latency.agentExecutionMs),
+    firstAnswerDeltaMs: Number(latency.first_answer_delta_ms ?? latency.firstAnswerDeltaMs),
+    clientTotalMs: Number(latency.client_total_ms ?? latency.clientTotalMs),
+  }
+  if (Number.isFinite(clientStartedAtMs) && Number.isFinite(clientEndedAtMs)) {
+    normalized.latency.clientTotalMs = Math.max(0, Math.round((clientEndedAtMs - clientStartedAtMs) * 100) / 100)
+  }
+  normalized.tokenUsage = {
+    inputTokens: Number(tokenUsage.input_tokens ?? tokenUsage.inputTokens),
+    outputTokens: Number(tokenUsage.output_tokens ?? tokenUsage.outputTokens),
+    totalTokens: Number(tokenUsage.total_tokens ?? tokenUsage.totalTokens),
+    cachedTokens: Number(tokenUsage.cached_tokens ?? tokenUsage.cachedTokens),
+    reasoningTokens: Number(tokenUsage.reasoning_tokens ?? tokenUsage.reasoningTokens),
+    available: Boolean(tokenUsage.available),
+  }
+  normalized.tokenRecords = Array.isArray(source.token_records || source.tokenRecords) ? [...(source.token_records || source.tokenRecords)] : []
+  normalized.llmCallCount = Number(source.llm_call_count ?? source.llmCallCount ?? normalized.tokenRecords.length ?? 0)
+  return normalized
+}
+
+function messageHasMetrics(message) {
+  const metrics = message?.metrics || {}
+  const latency = metrics.latency || {}
+  const tokenUsage = metrics.tokenUsage || {}
+  const hasLatency = [latency.serverTotalMs, latency.agentExecutionMs, latency.clientTotalMs]
+    .some((value) => Number.isFinite(Number(value)))
+  const hasToken = Boolean(tokenUsage.available) || Number.isFinite(Number(tokenUsage.totalTokens))
+  const hasCalls = Number.isFinite(Number(metrics.llmCallCount)) && Number(metrics.llmCallCount) > 0
+  return Boolean(hasLatency || hasToken || hasCalls)
+}
+
+function formatMetricDuration(value) {
+  const ms = Number(value)
+  if (!Number.isFinite(ms) || ms < 0) {
+    return ''
+  }
+  if (ms >= 1000) {
+    return `${(ms / 1000).toFixed(ms >= 10000 ? 1 : 2)}s`
+  }
+  return `${Math.round(ms)}ms`
+}
+
+function formatLatencyMetric(metrics) {
+  const latency = metrics?.latency || {}
+  const total = formatMetricDuration(latency.serverTotalMs) || formatMetricDuration(latency.clientTotalMs)
+  const firstAnswer = formatMetricDuration(latency.firstAnswerDeltaMs)
+  const parts = []
+  if (total) {
+    parts.push(`耗时 ${total}`)
+  }
+  if (firstAnswer) {
+    parts.push(`首响 ${firstAnswer}`)
+  }
+  return parts.length ? parts.join(' · ') : '耗时未记录'
+}
+
+function formatTokenMetric(metrics) {
+  const usage = metrics?.tokenUsage || {}
+  const total = Number(usage.totalTokens)
+  const input = Number(usage.inputTokens)
+  const output = Number(usage.outputTokens)
+  const pieces = []
+  if (Number.isFinite(total) && total > 0) {
+    pieces.push(`Tokens ${total}`)
+  } else {
+    pieces.push('Tokens 未返回')
+  }
+  if (Number.isFinite(input) && input > 0) {
+    pieces.push(`in ${input}`)
+  }
+  if (Number.isFinite(output) && output > 0) {
+    pieces.push(`out ${output}`)
+  }
+  return pieces.join(' · ')
+}
+
+function formatLlmCallMetric(metrics) {
+  const callCount = Number(metrics?.llmCallCount || 0)
+  if (!Number.isFinite(callCount) || callCount <= 0) {
+    return ''
+  }
+  const recordCount = Array.isArray(metrics?.tokenRecords) ? metrics.tokenRecords.length : 0
+  if (recordCount > callCount) {
+    return `LLM ${recordCount}`
+  }
+  return `LLM ${callCount}`
 }
 
 function routeModel(message) {
@@ -629,6 +650,11 @@ function updateStreamingAnswer(message, delta) {
 function renderStructuredPayload(message, payload) {
   const structured = pickStructuredResult(payload)
   const agentPayload = payload?.agent || null
+  message.metrics = normalizeMessageMetrics(
+    payload?.message_metrics || agentPayload?.message_metrics || structured?.message_metrics || null,
+    message.metrics?.clientStartedAtMs,
+    window.performance?.now?.() ?? Date.now(),
+  )
 
   if (agentPayload?.decision) {
     message.routeTrace = {
@@ -783,6 +809,7 @@ function hydrateChatHistory(history) {
       content: item.content || '',
       createdAt: item.created_at || '',
       routeTrace: item.metadata?.route_trace || null,
+      metrics: normalizeMessageMetrics(item.metadata?.message_metrics || null),
       loading: false,
     }
   })
@@ -1289,6 +1316,11 @@ async function submitMessage() {
       ...createEmptySourceData(),
       localAnswer: message,
     }
+    assistantMessage.metrics = normalizeMessageMetrics(
+      null,
+      assistantMessage.metrics?.clientStartedAtMs,
+      window.performance?.now?.() ?? Date.now(),
+    )
     if (error?.name !== 'AbortError') {
       ElMessage.error(message)
     }
@@ -1451,37 +1483,7 @@ onBeforeUnmount(() => {
 
               <el-card shadow="never" class="message-card" :class="`message-card-${message.role}`">
                 <div class="message-content">
-                  <template
-                    v-for="(block, blockIndex) in formatAnswerBlocks(message.content)"
-                    :key="`${message.id}-content-${blockIndex}`"
-                  >
-                    <p v-if="block.type === 'paragraph'">
-                      {{ block.text }}
-                    </p>
-                    <div v-else class="answer-reference-list">
-                      <div
-                        v-for="(line, lineIndex) in block.lines"
-                        :key="`${message.id}-reference-${blockIndex}-${lineIndex}`"
-                        class="answer-reference-line"
-                      >
-                        <template
-                          v-for="(segment, segmentIndex) in line.segments"
-                          :key="`${message.id}-reference-segment-${blockIndex}-${lineIndex}-${segmentIndex}`"
-                        >
-                          <a
-                            v-if="segment.type === 'link'"
-                            class="inline-reference-link"
-                            :href="segment.href"
-                            target="_blank"
-                            rel="noreferrer noopener"
-                          >
-                            {{ segment.text }}
-                          </a>
-                          <span v-else>{{ segment.text }}</span>
-                        </template>
-                      </div>
-                    </div>
-                  </template>
+                  <MessageContent :text="message.content" />
                 </div>
 
                 <div v-if="message.attachments?.length" class="attachment-list">
@@ -1495,32 +1497,40 @@ onBeforeUnmount(() => {
                 </div>
 
                 <div v-if="message.role === 'assistant'" class="message-footer">
-                  <div class="message-actions">
-                    <el-button
-                      v-if="messageHasLocalSources(message)"
-                      text
-                      size="small"
-                      @click="openSourceDrawer(message, 'local')"
-                    >
-                      {{ localSourceButtonLabel(message) }}
-                    </el-button>
-                    <el-button
-                      v-if="messageHasWebSources(message)"
-                      text
-                      size="small"
-                      @click="openSourceDrawer(message, 'web')"
-                    >
-                      {{ webSourceButtonLabel(message) }}
-                    </el-button>
-                    <a
-                      v-if="message.artifact?.url"
-                      class="artifact-link"
-                      :href="message.artifact.url"
-                      target="_blank"
-                      rel="noreferrer noopener"
-                    >
-                      打开 PDF 报告
-                    </a>
+                  <div class="message-footer-head">
+                    <div class="message-actions">
+                      <el-button
+                        v-if="messageHasLocalSources(message)"
+                        text
+                        size="small"
+                        @click="openSourceDrawer(message, 'local')"
+                      >
+                        {{ localSourceButtonLabel(message) }}
+                      </el-button>
+                      <el-button
+                        v-if="messageHasWebSources(message)"
+                        text
+                        size="small"
+                        @click="openSourceDrawer(message, 'web')"
+                      >
+                        {{ webSourceButtonLabel(message) }}
+                      </el-button>
+                      <a
+                        v-if="message.artifact?.url"
+                        class="artifact-link"
+                        :href="message.artifact.url"
+                        target="_blank"
+                        rel="noreferrer noopener"
+                      >
+                        打开 PDF 报告
+                      </a>
+                    </div>
+
+                    <div v-if="messageHasMetrics(message)" class="message-metrics">
+                      <span>{{ formatLatencyMetric(message.metrics) }}</span>
+                      <span>{{ formatTokenMetric(message.metrics) }}</span>
+                      <span v-if="formatLlmCallMetric(message.metrics)">{{ formatLlmCallMetric(message.metrics) }}</span>
+                    </div>
                   </div>
 
                   <details v-if="hasRouteTrace(message)" class="route-details">
@@ -1741,7 +1751,7 @@ onBeforeUnmount(() => {
             <section v-if="sourceDrawer.data.pdfInterpretation" class="drawer-section">
               <h3>PDF 图表解读</h3>
               <el-card shadow="never">
-                <p>{{ sourceDrawer.data.pdfInterpretation }}</p>
+                <MessageContent :text="sourceDrawer.data.pdfInterpretation" density="compact" />
               </el-card>
             </section>
 
@@ -1800,27 +1810,7 @@ onBeforeUnmount(() => {
             <section v-if="sourceDrawer.data.webPossibleAnswer" class="drawer-section">
               <h3>网页候选答案</h3>
               <el-card shadow="never">
-                <p
-                  v-for="(line, index) in splitLinkedReferenceLines(sourceDrawer.data.webPossibleAnswer)"
-                  :key="`web-possible-answer-${index}`"
-                  class="drawer-reference-line"
-                >
-                  <template
-                    v-for="(segment, segmentIndex) in line.segments"
-                    :key="`web-possible-answer-segment-${index}-${segmentIndex}`"
-                  >
-                    <a
-                      v-if="segment.type === 'link'"
-                      class="inline-reference-link"
-                      :href="segment.href"
-                      target="_blank"
-                      rel="noreferrer noopener"
-                    >
-                      {{ segment.text }}
-                    </a>
-                    <span v-else>{{ segment.text }}</span>
-                  </template>
-                </p>
+                <MessageContent :text="sourceDrawer.data.webPossibleAnswer" density="compact" />
               </el-card>
             </section>
 
@@ -2363,25 +2353,10 @@ body {
 }
 
 .message-content {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  line-height: 1.82;
   color: var(--app-text);
-  font-size: 15.5px;
+  min-width: 0;
 }
 
-.message-content p {
-  margin: 0;
-}
-
-.answer-reference-list {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.answer-reference-line,
 .drawer-reference-line {
   overflow-wrap: anywhere;
 }
@@ -2408,12 +2383,38 @@ body {
 .message-footer {
   margin-top: 18px;
   align-items: flex-start;
+  flex-direction: column;
+}
+
+.message-footer-head {
+  display: flex;
+  width: 100%;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
 }
 
 .message-actions {
   display: flex;
   flex-wrap: wrap;
   gap: 10px;
+}
+
+.message-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  color: var(--app-subtle);
+  font-size: 12px;
+}
+
+.message-metrics span {
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.05);
+  padding: 3px 8px;
+  white-space: nowrap;
 }
 
 .artifact-link {

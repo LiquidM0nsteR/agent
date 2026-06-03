@@ -36,10 +36,10 @@ class RAGConfig:
     reranker_model_path: str
     chunk_size: int = 900
     chunk_overlap: int = 180
-    top_k_bm25: int = 20
-    top_k_vector: int = 20
-    top_k_fused: int = 30
-    top_k_rerank: int = 6
+    top_k_bm25: int = 12
+    top_k_vector: int = 12
+    top_k_fused: int = 20
+    top_k_rerank: int = 4
     rrf_k: int = 60
     rerank_batch_size: int = 8
     rerank_max_length: int = 512
@@ -122,6 +122,10 @@ def infer_project_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def _top_k_env(name: str, default: str, *, limit: int = 20) -> int:
+    return max(1, min(int(os.getenv(name, default)), limit))
+
+
 def get_rag_config(knowledge_base_path: str = "", index_dir: str = "", project_root: str = "", embedding_model_path: str = "") -> RAGConfig:
     root = Path(project_root).expanduser().resolve() if project_root else infer_project_root()
     data_dir = root / "data"
@@ -142,10 +146,10 @@ def get_rag_config(knowledge_base_path: str = "", index_dir: str = "", project_r
         reranker_model_path=reranker_path,
         chunk_size=int(os.getenv("RAG_CHUNK_SIZE", "900")),
         chunk_overlap=int(os.getenv("RAG_CHUNK_OVERLAP", "180")),
-        top_k_bm25=int(os.getenv("RAG_TOP_K_BM25", os.getenv("RAG_SPARSE_TOP_K", "20"))),
-        top_k_vector=int(os.getenv("RAG_TOP_K_VECTOR", os.getenv("RAG_DENSE_TOP_K", "20"))),
-        top_k_fused=int(os.getenv("RAG_TOP_K_FUSED", "30")),
-        top_k_rerank=int(os.getenv("RAG_TOP_K_RERANK", os.getenv("RAG_FINAL_TOP_K", "6"))),
+        top_k_bm25=_top_k_env("RAG_TOP_K_BM25", os.getenv("RAG_SPARSE_TOP_K", "12")),
+        top_k_vector=_top_k_env("RAG_TOP_K_VECTOR", os.getenv("RAG_DENSE_TOP_K", "12")),
+        top_k_fused=_top_k_env("RAG_TOP_K_FUSED", "20"),
+        top_k_rerank=_top_k_env("RAG_TOP_K_RERANK", os.getenv("RAG_FINAL_TOP_K", "4")),
         rrf_k=int(os.getenv("RAG_RRF_K", "60")),
         rerank_batch_size=int(os.getenv("RAG_RERANK_BATCH_SIZE", "8")),
         rerank_max_length=int(os.getenv("RAG_RERANK_MAX_LENGTH", "512")),
@@ -482,9 +486,27 @@ def run_rag(
         )
         for idx, values in sorted(merged.items(), key=lambda item: item[1]["rrf_score"], reverse=True)[: config.top_k_fused]
     ]
-    reranked_hits = _rerank(query, fused_hits, config)
     reranker_executed = True
     reranker_error = ""
+    try:
+        reranked_hits = _rerank(query, fused_hits, config)
+    except Exception as exc:
+        reranker_executed = False
+        reranker_error = f"{type(exc).__name__}: {exc}"
+        reranked_hits = [
+            SearchHit(
+                chunk=hit.chunk,
+                rrf_score=hit.rrf_score,
+                reranker_score=float(hit.rrf_score),
+                vector_score=hit.vector_score,
+                bm25_score=hit.bm25_score,
+                vector_rank=hit.vector_rank,
+                bm25_rank=hit.bm25_rank,
+                hit_sources=hit.hit_sources,
+                matched_queries=hit.matched_queries,
+            )
+            for hit in fused_hits
+        ]
     hits = reranked_hits[: config.top_k_rerank]
     confidence, confidence_reason = _rag_confidence(query, hits, config)
     references = [hit.to_dict(include_text=False) | {"id": index, "url": hit.chunk.source_path} for index, hit in enumerate(hits, start=1)]
@@ -493,8 +515,9 @@ def run_rag(
         f"(sources={'+'.join(hit.hit_sources)}, rrf={hit.rrf_score:.4f}, rerank={hit.reranker_score:.4f})\n{hit.chunk.text}"
         for index, hit in enumerate(hits, start=1)
     )
+    ranker_description = "BGE Reranker 重排" if reranker_executed else f"RRF 融合排序（reranker 未执行：{reranker_error}）"
     answer = (
-        f"本地知识库混合检索完成，最终采用 BGE Reranker 重排后的 {len(hits)} 个片段。\n"
+        f"本地知识库混合检索完成，最终采用 {ranker_description} 后的 {len(hits)} 个片段。\n"
         f"RAG confidence={confidence:.3f} ({confidence_reason})\n\n{context}"
     )
     retrieval_trace = {

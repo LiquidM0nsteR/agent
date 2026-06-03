@@ -1,0 +1,48 @@
+{
+  "schema_version": 2,
+  "save_score_weights": {
+    "explicitness_score": 0.30,
+    "future_utility_score": 0.25,
+    "stability_score": 0.20,
+    "specificity_score": 0.10,
+    "confidence_score": 0.15,
+    "privacy_risk_score": -0.35,
+    "redundancy_score": -0.20
+  },
+  "save_thresholds": {
+    "save": 0.62,
+    "ask_confirmation": 0.45,
+    "low_confidence": 0.55
+  },
+  "retrieve_score_weights": {
+    "semantic_similarity": 0.34,
+    "task_relevance": 0.22,
+    "scope_match": 0.12,
+    "explicit_memory_boost": 0.10,
+    "recency_score": 0.07,
+    "last_used_score": 0.05,
+    "confidence": 0.12,
+    "sensitivity_penalty": -0.12
+  },
+  "retrieval": {
+    "candidate_limit": 24,
+    "min_retrieve_score": 0.35,
+    "planner_enabled": true
+  },
+  "privacy": {
+    "sensitive_requires_confirmation": true,
+    "allow_sensitive_context_injection": false,
+    "forbidden_action": "reject"
+  },
+  "dedupe": {
+    "semantic_merge_threshold": 0.92,
+    "semantic_supersede_threshold": 0.88
+  },
+  "retention": {
+    "medium_term_days": 90,
+    "ephemeral_days": 7
+  },
+  "audit": {
+    "max_preview_chars": 160
+  }
+}

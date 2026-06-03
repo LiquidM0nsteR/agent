@@ -139,17 +139,27 @@ class SerperClient:
         return WebSearchOutput(query=query, search_type=search_type, answer=self._extract_answer(raw), results=self._parse_results(raw, search_type, payload["num"]), raw=raw if include_raw else {})
 
     def _post(self, search_type: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-        response = requests.post(
-            f"{self.BASE_URL}/{search_type}",
-            headers={"X-API-KEY": self.api_key, "Content-Type": "application/json"},
-            json=payload,
-            timeout=self.timeout,
-        )
-        response.raise_for_status()
-        data = response.json()
-        if not isinstance(data, dict):
-            raise WebSearchError("Serper response must be a JSON object.")
-        return data
+        last_error: Exception | None = None
+        for attempt in range(3):
+            try:
+                response = requests.post(
+                    f"{self.BASE_URL}/{search_type}",
+                    headers={"X-API-KEY": self.api_key, "Content-Type": "application/json"},
+                    json=payload,
+                    timeout=self.timeout,
+                )
+                response.raise_for_status()
+                data = response.json()
+                if not isinstance(data, dict):
+                    raise WebSearchError("Serper response must be a JSON object.")
+                return data
+            except WebSearchError:
+                raise
+            except (requests.RequestException, ValueError) as exc:
+                last_error = exc
+                if attempt < 2:
+                    time.sleep(0.75 * (attempt + 1))
+        raise WebSearchError(f"Serper request failed: {last_error}")
 
     @staticmethod
     def _extract_answer(raw: Dict[str, Any]) -> str:
@@ -206,6 +216,7 @@ def _web_hybrid_config(k: int, multi_query_count: Any = None) -> RAGConfig:
     root = infer_project_root()
     model_dir = root / "models"
     query_count = resolve_multi_query_count(multi_query_count or os.getenv("AGENT_MULTI_QUERY_COUNT", os.getenv("RETRIEVAL_MULTI_QUERY_COUNT", "3")))
+    top_k_rerank = max(1, min(int(k), 20))
     return RAGConfig(
         project_root=root,
         knowledge_base_path=Path(),
@@ -215,10 +226,10 @@ def _web_hybrid_config(k: int, multi_query_count: Any = None) -> RAGConfig:
         embeddings_path=Path(),
         embedding_model_path=os.getenv("EMBEDDING_MODEL_PATH", str(model_dir / "bge-m3")),
         reranker_model_path=os.getenv("RERANK_MODEL_PATH", str(model_dir / "bge-reranker-v2-m3")),
-        top_k_bm25=int(os.getenv("WEB_TOP_K_BM25", os.getenv("RAG_TOP_K_BM25", "20"))),
-        top_k_vector=int(os.getenv("WEB_TOP_K_VECTOR", os.getenv("RAG_TOP_K_VECTOR", "20"))),
-        top_k_fused=int(os.getenv("WEB_TOP_K_FUSED", os.getenv("RAG_TOP_K_FUSED", "30"))),
-        top_k_rerank=max(1, int(k)),
+        top_k_bm25=max(1, min(int(os.getenv("WEB_TOP_K_BM25", os.getenv("RAG_TOP_K_BM25", "12"))), 20)),
+        top_k_vector=max(1, min(int(os.getenv("WEB_TOP_K_VECTOR", os.getenv("RAG_TOP_K_VECTOR", "12"))), 20)),
+        top_k_fused=max(1, min(int(os.getenv("WEB_TOP_K_FUSED", os.getenv("RAG_TOP_K_FUSED", "20"))), 20)),
+        top_k_rerank=top_k_rerank,
         rrf_k=int(os.getenv("WEB_RRF_K", os.getenv("RAG_RRF_K", "60"))),
         rerank_batch_size=int(os.getenv("RAG_RERANK_BATCH_SIZE", "8")),
         rerank_max_length=int(os.getenv("RAG_RERANK_MAX_LENGTH", "512")),

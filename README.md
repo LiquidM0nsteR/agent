@@ -2,16 +2,16 @@
 
 本项目当前包含：
 - FastAPI 后端入口：`backend/main.py`
-- LangGraph Agent：`backend/agent.py`
+- LangGraph Agent：`backend/agent/agent.py`，节点、状态和工具拆分在 `backend/agent/` 下
 - 本地 RAG、网页搜索、单细胞分析、多模态问答工具链
 - 登录、会话管理、长短期记忆与前端工作台
 
 ## 1. 目录说明
 
 - `backend/main.py`：API 入口、SSE 流式输出、会话与工作台接口。
-- `backend/agent.py`：LangGraph 图结构、节点逻辑、ReAct 路由、工具执行、finalize 与记忆写回。
+- `backend/agent/agent.py`：LangGraph 图结构入口；`backend/agent/agent_nodes.py`、`agent_state.py`、`agent_tools.py` 保留原脚本名并拆分节点、状态和工具。
 - `backend/tools/`：LLM、RAG、Web Search、单细胞分析工具。
-- `backend/memory.py`：Redis 短期记忆 + MySQL 原始长期记忆 + Qdrant 语义向量检索。
+- `backend/memory/`：Redis 短期记忆、LangGraph checkpoint、Qdrant 长期记忆、policy/scoring/retrieval/context/audit/user controls。
 - `backend/tools/RAG_build_index.py`：重建本地知识库 BM25 + 向量索引。
 - `frontend/`：聊天 UI。
 
@@ -32,24 +32,25 @@ redis-server
 
 通过环境变量按需覆盖默认配置。当前真实运行至少要关注这几组变量：
 
-- 本地 LLM / vLLM：
-  - `VLLM_MODEL_PATH`（默认 `models/Qwen2.5-VL-7B-Instruct`）
-  - `VLLM_SERVED_MODEL_NAME` / `VLLM_MODEL`
-  - `VLLM_BASE_URL`（默认 `http://127.0.0.1:8080/v1`）
-  - `VLLM_HOST` / `VLLM_PORT`
-  - `VLLM_GPU_MEMORY_UTILIZATION`
-  - `VLLM_MAX_MODEL_LEN`
-  - `VLLM_EXTRA_ARGS`
-  - `VLLM_ALLOWED_LOCAL_MEDIA_PATH`
+- Qwen / DashScope OpenAI 兼容接口：
+  - `QWEN_API_KEY`
+  - `QWEN_BASE_URL`（例如 `https://dashscope.aliyuncs.com/compatible-mode/v1`）
+  - `QWEN_MODEL`
+  - `QWEN_ROUTER_MODEL`（可选，路由模型覆盖）
+  - `QWEN_ANALYSIS_MODEL`（可选，工具与最终回答模型覆盖）
   - `EMBEDDING_MODEL_PATH`
   - `RERANK_MODEL_PATH`
 - Web Search：
   - `SERPER_API_KEY`
 - 记忆系统：
   - `REDIS_URL`
-  - `AGENT_MEMORY_TTL_MINUTES`
-  - `AGENT_MEMORY_VECTOR_COLLECTION`
-  - `AGENT_MEMORY_VECTOR_SCORE_THRESHOLD`
+  - `SHORT_TERM_TTL_SECONDS`
+  - `SHORT_TERM_MAX_MESSAGES`
+  - `SHORT_TERM_SUMMARY_THRESHOLD`
+  - `LONG_TERM_TOP_K`
+  - `SEMANTIC_QDRANT_PATH`
+  - `SEMANTIC_MEMORY_COLLECTION`
+  - `MEMORY_EMBEDDING_MODEL_PATH`
 - 行为控制：
   - `AGENT_SHORT_TERM_MAX_MESSAGES`
   - `AGENT_SHORT_TERM_SUMMARY_THRESHOLD`
@@ -69,7 +70,7 @@ redis-server
 
 说明：
 - Web Search 不再内置默认密钥；未配置 `SERPER_API_KEY` 时会直接报错并返回统一工具错误结果。
-- 短期记忆使用 Redis；长期记忆原文落 MySQL，语义检索走本地 Qdrant 向量库。
+- 短期记忆与 LangGraph checkpoint 使用 Redis；长期记忆摘要写入本地 Qdrant，不再依赖关系型数据库。
 
 ## 4. 启动服务
 
@@ -83,35 +84,15 @@ redis-server
 ./start.sh --host 0.0.0.0 --port 8000 --reload
 ```
 
-默认只会在退出时关闭本次 `./start.sh` 自己启动的 MySQL/Redis；如果需要连启动前已经存在的服务也一起关闭：
+默认只会在退出时关闭本次 `./start.sh` 自己启动的 Redis；如果需要连启动前已经存在的 Redis 也一起关闭：
 
 ```bash
 AGENT_STOP_EXISTING_SERVICES_ON_EXIT=1 ./start.sh
 ```
 
-后端自动拉起的 vLLM 会在 uvicorn 退出时关闭并释放显存。若需要连启动前已经存在、监听同一 `VLLM_PORT` 的 vLLM 也一起关闭：
-
-```bash
-AGENT_STOP_EXISTING_VLLM_ON_EXIT=1 ./start.sh
-```
-
 浏览器访问：`http://127.0.0.1:8000/`
 
-后端启动时只访问 vLLM 根地址的 `/health` 判断服务是否就绪，不在启动阶段发生成请求；推理接口统一使用 `VLLM_BASE_URL` 规范化后的 `/v1/chat/completions`。如果 `VLLM_HOST:VLLM_PORT` 已经有本地 vLLM 运行，则直接复用；如果未运行，后端会用 `VLLM_MODEL_PATH` 自动启动 OpenAI 兼容接口，默认监听 `127.0.0.1:8080`，并设置 `--max-model-len 8192`。vLLM 日志默认写入 `data/vllm_log.txt`，默认最多等待 `AGENT_SERVICE_STARTUP_TIMEOUT` 秒。
-
-也可以手动先启动 vLLM，再让 Agent 只通过本地地址调用：
-
-```bash
-vllm serve ./models/Qwen2.5-VL-7B-Instruct \
-  --served-model-name Qwen2.5-VL-7B-Instruct \
-  --host 127.0.0.1 \
-  --port 8080 \
-  --trust-remote-code \
-  --max-model-len 8192
-
-export VLLM_BASE_URL=http://127.0.0.1:8080/v1
-export VLLM_MODEL=Qwen2.5-VL-7B-Instruct
-```
+LLM 通过 `QWEN_BASE_URL` 指向的 OpenAI 兼容接口调用；`start.sh` 不再启动或管理本地 vLLM 进程。当前配置可写入项目根目录 `.env`，也可以在启动前通过环境变量导出。
 
 ## 5. 重建本地知识库索引
 
@@ -170,6 +151,10 @@ RAG、Web Search、单细胞分析在 Agent 内部统一保存为同一类 `tool
 - 会话详情：`GET /api/users/{user_id}/sessions/{session_id}`
 - 提交消息：`POST /api/agent/submit`
 - 清理短期记忆：`POST /api/users/{user_id}/workspace/memory/clear`
+- 查看长期记忆：`GET /api/users/{user_id}/memory`
+- 删除单条记忆：`DELETE /api/users/{user_id}/memory/{memory_id}`
+- 语义忘记：`POST /api/users/{user_id}/memory/forget`
+- 记忆开关：`GET/PUT /api/users/{user_id}/memory/settings`
 
 默认会话目录：
 
@@ -180,7 +165,7 @@ data/users/<user_id>/sessions/<session_id>/
 ## 8. 最小校验
 
 ```bash
-python -m py_compile backend/main.py backend/agent.py
+python -m py_compile backend/main.py backend/agent/agent.py backend/agent/agent_nodes.py backend/memory/manager.py
 ```
 
 然后至少手工验证：
