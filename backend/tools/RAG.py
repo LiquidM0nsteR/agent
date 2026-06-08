@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 import pickle
 import re
 import time
@@ -12,16 +11,16 @@ from typing import Any, Iterable, Sequence
 
 import numpy as np
 import torch
-from rank_bm25 import BM25Okapi
 from sentence_transformers import SentenceTransformer
 from transformers import AutoModelForSequenceClassification, AutoTokenizer
 
-from .RAG_build_index import build_rag_index as _build_rag_index_impl
+from .RAG_build_index import build_rag_index as _build_rag_index_impl, qdrant_client_session
+from ..util import choose_model_device, config, model_resource_lock
 
 DOCUMENT_SUFFIXES = {".pdf", ".docx", ".doc"}
 TEXT_SUFFIXES = {".txt", ".md", ".markdown"}
 SUPPORTED_SUFFIXES = DOCUMENT_SUFFIXES | TEXT_SUFFIXES
-DEFAULT_EMBEDDING_MODEL_NAME = "BAAI/bge-m3"
+DEFAULT_EMBEDDING_MODEL_NAME = str(config.rag.embedding_model_name)
 
 
 @dataclass(slots=True)
@@ -31,15 +30,16 @@ class RAGConfig:
     index_dir: Path
     chunks_path: Path
     bm25_path: Path
-    embeddings_path: Path
+    qdrant_path: Path
+    qdrant_collection: str
     embedding_model_path: str
     reranker_model_path: str
     chunk_size: int = 900
     chunk_overlap: int = 180
-    top_k_bm25: int = 20
-    top_k_vector: int = 20
-    top_k_fused: int = 30
-    top_k_rerank: int = 6
+    top_k_bm25: int = 12
+    top_k_vector: int = 12
+    top_k_fused: int = 20
+    top_k_rerank: int = 4
     rrf_k: int = 60
     rerank_batch_size: int = 8
     rerank_max_length: int = 512
@@ -122,35 +122,39 @@ def infer_project_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def _bounded_top_k(value: int, *, limit: int = 20) -> int:
+    return max(1, min(int(value), limit))
+
+
 def get_rag_config(knowledge_base_path: str = "", index_dir: str = "", project_root: str = "", embedding_model_path: str = "") -> RAGConfig:
     root = Path(project_root).expanduser().resolve() if project_root else infer_project_root()
-    data_dir = root / "data"
-    kb_path = Path(knowledge_base_path).expanduser().resolve() if knowledge_base_path else data_dir / "local_knowledge"
-    idx_dir = Path(index_dir).expanduser().resolve() if index_dir else data_dir / "local_knowledge_index"
-    local_bge = root / "models" / "bge-m3"
-    local_reranker = root / "models" / "bge-reranker-v2-m3"
-    emb_path = embedding_model_path or os.getenv("EMBEDDING_MODEL_PATH") or (str(local_bge) if local_bge.exists() else DEFAULT_EMBEDDING_MODEL_NAME)
-    reranker_path = os.getenv("RERANK_MODEL_PATH") or (str(local_reranker) if local_reranker.exists() else "BAAI/bge-reranker-v2-m3")
+    kb_path = Path(knowledge_base_path).expanduser().resolve() if knowledge_base_path else config.rag.path("knowledge_base_path")
+    idx_dir = Path(index_dir).expanduser().resolve() if index_dir else config.rag.path("index_dir")
+    local_bge = config.rag.path("embedding_model_path")
+    local_reranker = config.rag.path("reranker_model_path")
+    emb_path = embedding_model_path or (str(local_bge) if local_bge.exists() else str(config.rag.embedding_model_name))
+    reranker_path = str(local_reranker) if local_reranker.exists() else str(config.rag.reranker_model_name)
     return RAGConfig(
         project_root=root,
         knowledge_base_path=kb_path,
         index_dir=idx_dir,
         chunks_path=idx_dir / "chunks.jsonl",
         bm25_path=idx_dir / "bm25.pkl",
-        embeddings_path=idx_dir / "embeddings.npy",
+        qdrant_path=idx_dir / "qdrant",
+        qdrant_collection=str(config.rag.qdrant_collection),
         embedding_model_path=emb_path,
         reranker_model_path=reranker_path,
-        chunk_size=int(os.getenv("RAG_CHUNK_SIZE", "900")),
-        chunk_overlap=int(os.getenv("RAG_CHUNK_OVERLAP", "180")),
-        top_k_bm25=int(os.getenv("RAG_TOP_K_BM25", os.getenv("RAG_SPARSE_TOP_K", "20"))),
-        top_k_vector=int(os.getenv("RAG_TOP_K_VECTOR", os.getenv("RAG_DENSE_TOP_K", "20"))),
-        top_k_fused=int(os.getenv("RAG_TOP_K_FUSED", "30")),
-        top_k_rerank=int(os.getenv("RAG_TOP_K_RERANK", os.getenv("RAG_FINAL_TOP_K", "6"))),
-        rrf_k=int(os.getenv("RAG_RRF_K", "60")),
-        rerank_batch_size=int(os.getenv("RAG_RERANK_BATCH_SIZE", "8")),
-        rerank_max_length=int(os.getenv("RAG_RERANK_MAX_LENGTH", "512")),
-        confidence_threshold=float(os.getenv("AGENT_RAG_CONFIDENCE_THRESHOLD", os.getenv("RAG_RERANKER_CONFIDENCE_THRESHOLD", "0.58"))),
-        multi_query_count=resolve_multi_query_count(os.getenv("AGENT_MULTI_QUERY_COUNT", os.getenv("RETRIEVAL_MULTI_QUERY_COUNT", "3"))),
+        chunk_size=int(config.rag.chunk_size),
+        chunk_overlap=int(config.rag.chunk_overlap),
+        top_k_bm25=_bounded_top_k(config.rag.top_k_bm25),
+        top_k_vector=_bounded_top_k(config.rag.top_k_vector),
+        top_k_fused=_bounded_top_k(config.rag.top_k_fused),
+        top_k_rerank=_bounded_top_k(config.rag.top_k_rerank),
+        rrf_k=int(config.rag.rrf_k),
+        rerank_batch_size=int(config.rag.rerank_batch_size),
+        rerank_max_length=int(config.rag.rerank_max_length),
+        confidence_threshold=float(config.rag.confidence_threshold),
+        multi_query_count=resolve_multi_query_count(config.rag.multi_query_count),
     )
 
 
@@ -243,28 +247,15 @@ def _extract_text(path: Path) -> list[tuple[str, int | None, dict[str, Any]]]:
     raise ValueError(f"不支持的文件类型：{suffix}")
 
 
-def _chunk_text(text: str, chunk_size: int, chunk_overlap: int) -> list[str]:
-    if not text:
-        return []
-    if len(text) <= chunk_size:
-        return [text]
-    chunks, start = [], 0
-    while start < len(text):
-        end = min(start + chunk_size, len(text))
-        chunks.append(text[start:end].strip())
-        if end == len(text):
-            break
-        start = max(end - chunk_overlap, start + 1)
-    return [chunk for chunk in chunks if chunk]
-
-
-@lru_cache(maxsize=2)
-def _load_embedder(model_path: str) -> SentenceTransformer:
-    return SentenceTransformer(model_path)
+@lru_cache(maxsize=8)
+def _load_embedder(model_path: str, device: str) -> SentenceTransformer:
+    with model_resource_lock("bge_m3_load"):
+        return SentenceTransformer(model_path, device=device)
 
 
 def _encode(model: SentenceTransformer, texts: Sequence[str]) -> np.ndarray:
-    vectors = model.encode(list(texts), normalize_embeddings=True, show_progress_bar=False)
+    with model_resource_lock("bge_m3_encode"):
+        vectors = model.encode(list(texts), normalize_embeddings=True, show_progress_bar=False)
     return np.asarray(vectors, dtype=np.float32)
 
 
@@ -272,19 +263,22 @@ def build_rag_index(knowledge_base_path: str = "", index_dir: str = "", files: l
     return _build_rag_index_impl(knowledge_base_path=knowledge_base_path, index_dir=index_dir, files=files, clean=clean)
 
 
-def _load_index(config: RAGConfig) -> tuple[list[RAGChunk], dict[str, Any], np.ndarray]:
+def _load_index(config: RAGConfig) -> tuple[list[RAGChunk], dict[str, Any]]:
     chunks = [RAGChunk.from_json(row) for row in _read_jsonl(config.chunks_path)]
     with config.bm25_path.open("rb") as handle:
         bm25_bundle = pickle.load(handle)
-    embeddings = np.load(config.embeddings_path)
-    return chunks, bm25_bundle, embeddings
+    return chunks, bm25_bundle
 
 
-def _rank_dense(query: str, chunks: list[RAGChunk], embeddings: np.ndarray, config: RAGConfig) -> list[tuple[int, float]]:
-    query_vector = _encode(_load_embedder(config.embedding_model_path), [query])[0]
-    scores = embeddings @ query_vector
-    order = np.argsort(-scores)[: config.top_k_vector]
-    return [(int(idx), float(scores[idx])) for idx in order]
+def _qdrant_index_ready(config: RAGConfig, expected_count: int) -> bool:
+    if not config.qdrant_path.exists():
+        return False
+    with qdrant_client_session(config.qdrant_path) as client:
+        if not client.collection_exists(collection_name=config.qdrant_collection):
+            return False
+        collection_info = client.get_collection(collection_name=config.qdrant_collection)
+        point_count = int(collection_info.points_count)
+    return point_count == int(expected_count)
 
 
 def _rank_sparse(query: str, bm25_bundle: dict[str, Any], config: RAGConfig) -> list[tuple[int, float]]:
@@ -293,13 +287,22 @@ def _rank_sparse(query: str, bm25_bundle: dict[str, Any], config: RAGConfig) -> 
     return [(int(idx), float(scores[idx])) for idx in order]
 
 
-def _rank_dense_multi(queries: Sequence[str], embeddings: np.ndarray, config: RAGConfig) -> list[tuple[str, list[tuple[int, float]]]]:
-    query_vectors = _encode(_load_embedder(config.embedding_model_path), list(queries))
+def _rank_dense_multi(queries: Sequence[str], config: RAGConfig) -> list[tuple[str, list[tuple[int, float]]]]:
+    query_vectors = _encode(_load_embedder(config.embedding_model_path, choose_model_device("bge_m3")), list(queries))
     rankings: list[tuple[str, list[tuple[int, float]]]] = []
-    for query, query_vector in zip(queries, query_vectors):
-        scores = embeddings @ query_vector
-        order = np.argsort(-scores)[: config.top_k_vector]
-        rankings.append((query, [(int(idx), float(scores[idx])) for idx in order]))
+    with qdrant_client_session(config.qdrant_path) as client:
+        for query, query_vector in zip(queries, query_vectors):
+            response = client.query_points(
+                collection_name=config.qdrant_collection,
+                query=[float(value) for value in query_vector],
+                limit=int(config.top_k_vector),
+                with_payload=True,
+            )
+            ranked: list[tuple[int, float]] = []
+            for point in response.points:
+                payload = dict(point.payload or {})
+                ranked.append((int(payload["chunk_index"]), float(point.score)))
+            rankings.append((query, ranked))
     return rankings
 
 
@@ -355,13 +358,13 @@ def _rank_trace_results(runs: Sequence[tuple[str, list[tuple[int, float]]]], chu
     return results
 
 
-@lru_cache(maxsize=1)
-def _load_reranker(model_path: str) -> tuple[Any, Any, str]:
-    tokenizer = AutoTokenizer.from_pretrained(model_path)
-    model = AutoModelForSequenceClassification.from_pretrained(model_path)
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    model.to(device)
-    model.eval()
+@lru_cache(maxsize=4)
+def _load_reranker(model_path: str, device: str) -> tuple[Any, Any, str]:
+    with model_resource_lock("bge_reranker_load"):
+        tokenizer = AutoTokenizer.from_pretrained(model_path)
+        model = AutoModelForSequenceClassification.from_pretrained(model_path)
+        model.to(device)
+        model.eval()
     return tokenizer, model, device
 
 
@@ -373,22 +376,23 @@ def _sigmoid(values: np.ndarray) -> np.ndarray:
 def _rerank(query: str, hits: list[SearchHit], config: RAGConfig) -> list[SearchHit]:
     if not hits:
         return []
-    tokenizer, model, device = _load_reranker(config.reranker_model_path)
+    tokenizer, model, device = _load_reranker(config.reranker_model_path, choose_model_device("reranker"))
     raw_scores: list[float] = []
     pairs = [(query, hit.chunk.text) for hit in hits]
     batch_size = max(1, int(config.rerank_batch_size))
-    with torch.no_grad():
-        for start in range(0, len(pairs), batch_size):
-            batch_pairs = pairs[start : start + batch_size]
-            encoded = tokenizer(
-                batch_pairs,
-                padding=True,
-                truncation=True,
-                max_length=config.rerank_max_length,
-                return_tensors="pt",
-            ).to(device)
-            logits = model(**encoded).logits.detach().float().cpu().numpy().reshape(-1)
-            raw_scores.extend(float(item) for item in logits)
+    with model_resource_lock("bge_reranker_forward"):
+        with torch.no_grad():
+            for start in range(0, len(pairs), batch_size):
+                batch_pairs = pairs[start : start + batch_size]
+                encoded = tokenizer(
+                    batch_pairs,
+                    padding=True,
+                    truncation=True,
+                    max_length=config.rerank_max_length,
+                    return_tensors="pt",
+                ).to(device)
+                logits = model(**encoded).logits.detach().float().cpu().numpy().reshape(-1)
+                raw_scores.extend(float(item) for item in logits)
     normalized = _sigmoid(np.asarray(raw_scores, dtype=np.float32))
     reranked = [
         SearchHit(
@@ -450,23 +454,21 @@ def run_rag(
     knowledge_base_path: str = "",
     index_dir: str = "",
     files: list[str] | None = None,
-    history: Any = None,
     queries: Sequence[Any] | None = None,
     multi_query_count: Any = None,
     **_: Any,
 ) -> dict[str, Any]:
-    del history
     started_at = time.perf_counter()
     config = get_rag_config(knowledge_base_path, index_dir)
-    if files or not (config.chunks_path.exists() and config.bm25_path.exists() and config.embeddings_path.exists()):
+    if files or not (config.chunks_path.exists() and config.bm25_path.exists()):
         build_rag_index(knowledge_base_path=knowledge_base_path, index_dir=index_dir, files=files, clean=True)
-    chunks, bm25_bundle, embeddings = _load_index(config)
-    if len(chunks) != int(embeddings.shape[0]):
+    chunks, bm25_bundle = _load_index(config)
+    if not _qdrant_index_ready(config, len(chunks)):
         build_rag_index(knowledge_base_path=knowledge_base_path, index_dir=index_dir, files=files, clean=True)
-        chunks, bm25_bundle, embeddings = _load_index(config)
+        chunks, bm25_bundle = _load_index(config)
     query_count = resolve_multi_query_count(multi_query_count, config.multi_query_count)
     query_list = normalize_queries(query, queries, query_count)
-    dense = _rank_dense_multi(query_list, embeddings, config)
+    dense = _rank_dense_multi(query_list, config)
     sparse = _rank_sparse_multi(query_list, bm25_bundle, config)
     merged = _rrf(dense, sparse, config)
     fused_hits = [
@@ -482,19 +484,52 @@ def run_rag(
         )
         for idx, values in sorted(merged.items(), key=lambda item: item[1]["rrf_score"], reverse=True)[: config.top_k_fused]
     ]
-    reranked_hits = _rerank(query, fused_hits, config)
     reranker_executed = True
     reranker_error = ""
+    try:
+        reranked_hits = _rerank(query, fused_hits, config)
+    except Exception as exc:
+        reranker_executed = False
+        reranker_error = f"{type(exc).__name__}: {exc}"
+        reranked_hits = [
+            SearchHit(
+                chunk=hit.chunk,
+                rrf_score=hit.rrf_score,
+                reranker_score=float(hit.rrf_score),
+                vector_score=hit.vector_score,
+                bm25_score=hit.bm25_score,
+                vector_rank=hit.vector_rank,
+                bm25_rank=hit.bm25_rank,
+                hit_sources=hit.hit_sources,
+                matched_queries=hit.matched_queries,
+            )
+            for hit in fused_hits
+        ]
     hits = reranked_hits[: config.top_k_rerank]
     confidence, confidence_reason = _rag_confidence(query, hits, config)
-    references = [hit.to_dict(include_text=False) | {"id": index, "url": hit.chunk.source_path} for index, hit in enumerate(hits, start=1)]
+    references = []
+    for index, hit in enumerate(hits, start=1):
+        reference = hit.to_dict(include_text=False) | {
+            "id": index,
+            "url": hit.chunk.source_path,
+            "quote": hit.chunk.text,
+            "text": hit.chunk.text,
+            "original_text": hit.chunk.text,
+            "citation": f"[{index}] {hit.chunk.title} p.{hit.chunk.page or '-'}",
+            "source_title": hit.chunk.title,
+            "source_path": hit.chunk.source_path,
+            "page": hit.chunk.page,
+            "chunk_id": hit.chunk.chunk_id,
+        }
+        references.append(reference)
     context = "\n\n".join(
         f"[{index}] {hit.chunk.title} p.{hit.chunk.page or '-'} "
         f"(sources={'+'.join(hit.hit_sources)}, rrf={hit.rrf_score:.4f}, rerank={hit.reranker_score:.4f})\n{hit.chunk.text}"
         for index, hit in enumerate(hits, start=1)
     )
+    ranker_description = "BGE Reranker 重排" if reranker_executed else f"RRF 融合排序（reranker 未执行：{reranker_error}）"
     answer = (
-        f"本地知识库混合检索完成，最终采用 BGE Reranker 重排后的 {len(hits)} 个片段。\n"
+        f"本地知识库混合检索完成，最终采用 {ranker_description} 后的 {len(hits)} 个片段。\n"
         f"RAG confidence={confidence:.3f} ({confidence_reason})\n\n{context}"
     )
     retrieval_trace = {
@@ -503,6 +538,9 @@ def run_rag(
         "bm25_executed": True,
         "bm25_candidate_count": sum(len(run) for _, run in sparse),
         "vector_executed": True,
+        "vector_backend": "qdrant",
+        "qdrant_path": str(config.qdrant_path),
+        "qdrant_collection": config.qdrant_collection,
         "vector_candidate_count": sum(len(run) for _, run in dense),
         "rrf_executed": True,
         "rrf_fused_count": len(fused_hits),
@@ -529,6 +567,8 @@ def run_rag(
         "top_k_fused": config.top_k_fused,
         "top_k_rerank": config.top_k_rerank,
         "multi_query_count": query_count,
+        "vector_backend": "qdrant",
+        "qdrant_collection": config.qdrant_collection,
         "reranker_confidence_threshold": config.confidence_threshold,
     }
     eval_trace = {
@@ -561,6 +601,8 @@ def run_rag(
         "meta": {
             "knowledge_base_path": str(config.knowledge_base_path),
             "index_dir": str(config.index_dir),
+            "qdrant_path": str(config.qdrant_path),
+            "qdrant_collection": config.qdrant_collection,
             "files": files or [],
             "retrieval_params": retrieval_params,
             "retrieval_trace": retrieval_trace,

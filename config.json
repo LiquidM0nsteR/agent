@@ -1,0 +1,219 @@
+{
+  "python": {
+    "bin": "/root/miniconda3/envs/dnagpt/bin/python",
+    "path_prefix": "/root/miniconda3/envs/dnagpt/bin",
+    "pythonpath": [],
+    "env": {
+      "OMP_NUM_THREADS": "8"
+    }
+  },
+  "redis": {
+    "enabled": true,
+    "bin": "/usr/bin/redis-stack-server",
+    "cli": "/usr/bin/redis-cli",
+    "host": "127.0.0.1",
+    "port": 6379,
+    "data_dir": "data/memory/redis",
+    "log": "data/logs/redis-stack.log",
+    "appendonly": true,
+    "daemonize": true,
+    "startup_timeout_seconds": 60,
+    "stop_existing_services_on_exit": false
+  },
+  "vllm": {
+    "enabled": true,
+    "model_path": "models/Qwen3-VL-30B-A3B-Instruct-AWQ-4bit",
+    "served_model_name": "Qwen3-VL-30B-A3B-Instruct-AWQ-4bit",
+    "host": "127.0.0.1",
+    "port": 8001,
+    "tensor_parallel_size": 2,
+    "pipeline_parallel_size": 1,
+    "data_parallel_size": 1,
+    "gpu_memory_utilization": 0.8,
+    "max_model_len": 65536,
+    "dtype": "auto",
+    "quantization": null,
+    "kv_cache_dtype": "fp8_per_token_head",
+    "max_num_seqs": 32,
+    "max_num_batched_tokens": 65536,
+    "trust_remote_code": true,
+    "enforce_eager": false,
+    "generation_config": "vllm",
+    "limit_mm_per_prompt": {
+      "image": 4,
+      "video": 0
+    },
+    "log": "data/logs/vllm.log",
+    "pid_file": "data/logs/vllm.pid",
+    "startup_timeout_seconds": 600,
+    "stop_on_exit": true,
+    "extra_args": [],
+    "enable_auto_tool_choice": true,
+    "tool_call_parser": "qwen3_xml"
+  },
+  "backend": {
+    "enabled": true,
+    "app": "backend.main:app",
+    "host": "127.0.0.1",
+    "port": 8000,
+    "log": "data/logs/backend.log",
+    "pid_file": "data/logs/backend.pid",
+    "extra_args": []
+  },
+  "llm": {
+    "QWEN_API_KEY": "EMPTY",
+    "QWEN_BASE_URL": "http://127.0.0.1:8001/v1",
+    "QWEN_MODEL": "Qwen3-VL-30B-A3B-Instruct-AWQ-4bit",
+    "QWEN_ROUTER_MODEL": "Qwen3-VL-30B-A3B-Instruct-AWQ-4bit",
+    "QWEN_ANALYSIS_MODEL": "Qwen3-VL-30B-A3B-Instruct-AWQ-4bit",
+    "api_key": "EMPTY",
+    "base_url": "http://127.0.0.1:8001/v1",
+    "model": "Qwen3-VL-30B-A3B-Instruct-AWQ-4bit",
+    "router_model": "Qwen3-VL-30B-A3B-Instruct-AWQ-4bit",
+    "analysis_model": "Qwen3-VL-30B-A3B-Instruct-AWQ-4bit",
+    "final_model": "Qwen3-VL-30B-A3B-Instruct-AWQ-4bit",
+    "instance_count": 1,
+    "default_temperature": 0.2,
+    "default_max_tokens": 4096
+  },
+  "memory": {
+    "REDIS_URL": "redis://127.0.0.1:6379",
+    "redis_url": "redis://127.0.0.1:6379",
+    "short_term_max_messages": 12,
+    "short_term_summary_threshold": 8,
+    "short_term_ttl_seconds": 604800,
+    "long_term_top_k": 3,
+    "semantic_qdrant_path": "data/memory/qdrant",
+    "semantic_memory_collection": "agent_semantic_memory",
+    "embedding_model_path": "models/bge-m3",
+    "embedding_batch_size": 16,
+    "extractor_max_tokens": 2048,
+    "retrieval_planner_max_tokens": 2048
+  },
+  "rag": {
+    "knowledge_base_path": "data/local_knowledge",
+    "index_dir": "data/local_knowledge_index",
+    "qdrant_collection": "local_knowledge_chunks",
+    "embedding_model_path": "models/bge-m3",
+    "embedding_model_name": "BAAI/bge-m3",
+    "reranker_model_path": "models/bge-reranker-v2-m3",
+    "reranker_model_name": "BAAI/bge-reranker-v2-m3",
+    "chunk_size": 900,
+    "chunk_overlap": 180,
+    "sentence_overlap": 1,
+    "min_chunk_chars": 260,
+    "top_k_bm25": 12,
+    "top_k_vector": 12,
+    "top_k_fused": 20,
+    "top_k_rerank": 4,
+    "rrf_k": 60,
+    "rerank_batch_size": 8,
+    "rerank_max_length": 512,
+    "confidence_threshold": 0.58,
+    "multi_query_count": 3
+  },
+  "web": {
+    "serper_api_key": "",
+    "serper_base_url": "https://google.serper.dev",
+    "timeout_seconds": 20,
+    "retry_count": 3,
+    "retry_backoff_seconds": 0.75,
+    "default_gl": "us",
+    "default_hl": "en",
+    "num_results": 8,
+    "top_k_bm25": 12,
+    "top_k_vector": 12,
+    "top_k_fused": 20,
+    "rrf_k": 60,
+    "multi_query_count": 3
+  },
+  "single_cell": {
+    "model_dir_cls": "models/scgpt_cls_2",
+    "n_hvg": 1200,
+    "n_bins": 51,
+    "batch_size": 128,
+    "batch_key": "str_batch",
+    "gene_corr_thr": 0.3,
+    "gene_corr_topk": 10,
+    "context_length": 1200,
+    "cluster_resolution": 1.0,
+    "seed": 0,
+    "amp": true,
+    "gene_id_path": "data/gene_id.txt"
+  },
+  "workspace_defaults": {
+    "temperature": 0.2,
+    "max_new_tokens": 4096,
+    "router_max_tokens": 8192,
+    "short_term_max_messages": 12,
+    "short_term_summary_threshold": 8,
+    "long_term_top_k": 3,
+    "local_source_min_score": 0.35,
+    "web_source_min_score": 1.5,
+    "enable_profile_memory": true,
+    "enable_semantic_memory": true,
+    "stream_answer_delta": true,
+    "search_provider": "serper",
+    "search_prefers_official_sources": true
+  },
+  "benchmark": {
+    "enabled": true,
+    "backend_startup_timeout_seconds": 120,
+    "args": [
+      "--num-samples",
+      "500",
+      "--mode",
+      "api",
+      "--dataset-dir",
+      "data/test",
+      "--single-json-output",
+      "benchmark/results/agent_data_test_500_eval16_tp2_timeout1000.json",
+      "--timeout",
+      "1000",
+      "--eval-concurrency",
+      "16"
+    ],
+    "ragas_judge_model": "qwen3.6-flash",
+    "ragas_judge_base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    "ragas_judge_api_key": "",
+    "ragas_embedding_model": "models/bge-m3",
+    "ragas_embedding_device": "gpu",
+    "ragas_judge_max_tokens": 4096,
+    "ragas_judge_timeout": 120,
+    "ragas_judge_max_retries": 1,
+    "ragas_embedding_batch_size": 16,
+    "thresholds": {
+      "intent_accuracy": 0.8,
+      "tool_recall": 0.8,
+      "forbidden_tool_violation_rate": 0.0,
+      "rag_pipeline_accuracy": 0.75,
+      "literature_recall@5": 0.6,
+      "literature_recall@10": 0.75
+    }
+  },
+  "model_resource": {
+    "max_concurrency": 5,
+    "default_devices": [
+      "cuda:0",
+      "cuda:1"
+    ],
+    "device_pools": {
+      "single_cell": [
+        "cuda:0",
+        "cuda:1"
+      ],
+      "bge_m3": [
+        "cuda:0",
+        "cuda:1"
+      ],
+      "reranker": [
+        "cuda:0",
+        "cuda:1"
+      ],
+      "memory": [
+        "cuda:0",
+        "cuda:1"
+      ]
+    }
+  }
+}

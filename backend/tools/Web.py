@@ -6,16 +6,17 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Literal
 
+import numpy as np
 import requests
 from rank_bm25 import BM25Okapi
 
+from ..util import choose_model_device, config
 from .RAG import (
     RAGChunk,
     RAGConfig,
     SearchHit,
     _encode,
     _load_embedder,
-    _rank_dense_multi,
     _rank_sparse_multi,
     _rerank,
     _rrf,
@@ -89,7 +90,7 @@ class WebSearchOutput:
 
 
 class SerperClient:
-    BASE_URL = "https://google.serper.dev"
+    BASE_URL = str(config.web.serper_base_url)
     RESULT_KEYS = {
         "search": ["organic", "peopleAlsoAsk", "relatedSearches"],
         "news": ["news"],
@@ -103,11 +104,11 @@ class SerperClient:
         "autocomplete": ["suggestions"],
     }
 
-    def __init__(self, api_key: str | None = None, timeout: int = 20, default_gl: str = "us", default_hl: str = "en") -> None:
-        self.api_key = api_key or os.getenv("SERPER_API_KEY")
-        self.timeout = timeout
-        self.default_gl = default_gl
-        self.default_hl = default_hl
+    def __init__(self, api_key: str | None = None, timeout: int | None = None, default_gl: str | None = None, default_hl: str | None = None) -> None:
+        self.api_key = api_key or os.getenv("SERPER_API_KEY") or str(config.web.serper_api_key or "")
+        self.timeout = int(config.web.timeout_seconds if timeout is None else timeout)
+        self.default_gl = str(config.web.default_gl if default_gl is None else default_gl)
+        self.default_hl = str(config.web.default_hl if default_hl is None else default_hl)
         if not self.api_key:
             raise WebSearchError("SERPER_API_KEY is not set.")
 
@@ -139,17 +140,27 @@ class SerperClient:
         return WebSearchOutput(query=query, search_type=search_type, answer=self._extract_answer(raw), results=self._parse_results(raw, search_type, payload["num"]), raw=raw if include_raw else {})
 
     def _post(self, search_type: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-        response = requests.post(
-            f"{self.BASE_URL}/{search_type}",
-            headers={"X-API-KEY": self.api_key, "Content-Type": "application/json"},
-            json=payload,
-            timeout=self.timeout,
-        )
-        response.raise_for_status()
-        data = response.json()
-        if not isinstance(data, dict):
-            raise WebSearchError("Serper response must be a JSON object.")
-        return data
+        last_error: Exception | None = None
+        for attempt in range(int(config.web.retry_count)):
+            try:
+                response = requests.post(
+                    f"{self.BASE_URL}/{search_type}",
+                    headers={"X-API-KEY": self.api_key, "Content-Type": "application/json"},
+                    json=payload,
+                    timeout=self.timeout,
+                )
+                response.raise_for_status()
+                data = response.json()
+                if not isinstance(data, dict):
+                    raise WebSearchError("Serper response must be a JSON object.")
+                return data
+            except WebSearchError:
+                raise
+            except (requests.RequestException, ValueError) as exc:
+                last_error = exc
+                if attempt < int(config.web.retry_count) - 1:
+                    time.sleep(float(config.web.retry_backoff_seconds) * (attempt + 1))
+        raise WebSearchError(f"Serper request failed: {last_error}")
 
     @staticmethod
     def _extract_answer(raw: Dict[str, Any]) -> str:
@@ -204,24 +215,25 @@ def freshness_to_tbs(freshness: str | None) -> str | None:
 
 def _web_hybrid_config(k: int, multi_query_count: Any = None) -> RAGConfig:
     root = infer_project_root()
-    model_dir = root / "models"
-    query_count = resolve_multi_query_count(multi_query_count or os.getenv("AGENT_MULTI_QUERY_COUNT", os.getenv("RETRIEVAL_MULTI_QUERY_COUNT", "3")))
+    query_count = resolve_multi_query_count(multi_query_count or config.web.multi_query_count)
+    top_k_rerank = max(1, min(int(k), 20))
     return RAGConfig(
         project_root=root,
         knowledge_base_path=Path(),
         index_dir=Path(),
         chunks_path=Path(),
         bm25_path=Path(),
-        embeddings_path=Path(),
-        embedding_model_path=os.getenv("EMBEDDING_MODEL_PATH", str(model_dir / "bge-m3")),
-        reranker_model_path=os.getenv("RERANK_MODEL_PATH", str(model_dir / "bge-reranker-v2-m3")),
-        top_k_bm25=int(os.getenv("WEB_TOP_K_BM25", os.getenv("RAG_TOP_K_BM25", "20"))),
-        top_k_vector=int(os.getenv("WEB_TOP_K_VECTOR", os.getenv("RAG_TOP_K_VECTOR", "20"))),
-        top_k_fused=int(os.getenv("WEB_TOP_K_FUSED", os.getenv("RAG_TOP_K_FUSED", "30"))),
-        top_k_rerank=max(1, int(k)),
-        rrf_k=int(os.getenv("WEB_RRF_K", os.getenv("RAG_RRF_K", "60"))),
-        rerank_batch_size=int(os.getenv("RAG_RERANK_BATCH_SIZE", "8")),
-        rerank_max_length=int(os.getenv("RAG_RERANK_MAX_LENGTH", "512")),
+        qdrant_path=Path(),
+        qdrant_collection="",
+        embedding_model_path=str(config.rag.path("embedding_model_path")),
+        reranker_model_path=str(config.rag.path("reranker_model_path")),
+        top_k_bm25=max(1, min(int(config.web.top_k_bm25), 20)),
+        top_k_vector=max(1, min(int(config.web.top_k_vector), 20)),
+        top_k_fused=max(1, min(int(config.web.top_k_fused), 20)),
+        top_k_rerank=top_k_rerank,
+        rrf_k=int(config.web.rrf_k),
+        rerank_batch_size=int(config.rag.rerank_batch_size),
+        rerank_max_length=int(config.rag.rerank_max_length),
         confidence_threshold=0.0,
         multi_query_count=query_count,
     )
@@ -249,6 +261,19 @@ def _dedupe_web_results(results: list[WebResult]) -> list[WebResult]:
     return list(deduped.values())
 
 
+def _rank_dense_web_results(query_list: list[str], document_embeddings: np.ndarray, config: RAGConfig) -> list[tuple[str, list[tuple[int, float]]]]:
+    # 网页结果没有 Qdrant 索引，直接用内存中的网页 embedding 做向量召回。
+    if len(document_embeddings) == 0:
+        return [(query, []) for query in query_list]
+    query_embeddings = _encode(_load_embedder(config.embedding_model_path, choose_model_device("bge_m3")), query_list)
+    scores = np.matmul(query_embeddings, document_embeddings.T)
+    rankings: list[tuple[str, list[tuple[int, float]]]] = []
+    for query, row in zip(query_list, scores):
+        order = np.argsort(-row)[: config.top_k_vector]
+        rankings.append((query, [(int(index), float(row[index])) for index in order]))
+    return rankings
+
+
 def _rank_web_results(query: str, query_list: list[str], results: list[WebResult], config: RAGConfig) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     documents = [_web_text(item) for item in results]
     chunks = [
@@ -264,8 +289,8 @@ def _rank_web_results(query: str, query_list: list[str], results: list[WebResult
         for index, item in enumerate(results)
     ]
     bm25_bundle = {"bm25": BM25Okapi([_tokenize(text) for text in documents])}
-    embeddings = _encode(_load_embedder(config.embedding_model_path), documents)
-    dense = _rank_dense_multi(query_list, embeddings, config)
+    embeddings = _encode(_load_embedder(config.embedding_model_path, choose_model_device("bge_m3")), documents)
+    dense = _rank_dense_web_results(query_list, embeddings, config)
     sparse = _rank_sparse_multi(query_list, bm25_bundle, config)
     merged = _rrf(dense, sparse, config)
     fused_hits = [

@@ -1,27 +1,54 @@
 # Python
 __pycache__/
-*.pyc
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 
-# 模型权重
-models/
-*.pt
-*.bin
-
-# 数据
-data/
-*.h5ad
-
-# 环境
+# Environment and secrets
 .env
-.venv/
-conda-meta/
+.env.*
+!.env.example
+config.local.json
+secrets.json
 
-# 日志
-logs/
-*.log
+# Models and large checkpoints
+models/
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.bin
+*.onnx
+*.onnx_data
 
-# IDE
+# Runtime data and generated indexes
+data/users/
+data/logs/
+data/uploads/
+data/memory/
+data/test/runtime/
+data/scweb.h5ad
+backend/scgpt_source/data/cuda_temp/
+
+# Benchmark generated outputs
+benchmark/results/
+benchmark/test_summary.md
+benchmark/output/
+
+# Frontend generated dependencies/build
+frontend/node_modules/
+frontend/dist/
+
+# OS/editor
+.DS_Store
 .vscode/
 .idea/
 
-.ipynb_checkpoints/
+# Keep local knowledge folder but do not upload corpus files
+
+# Keep local knowledge folders but do not upload corpus or generated embeddings
+data/local_knowledge/*
+!data/local_knowledge/.gitkeep
+data/local_knowledge_index/*
+!data/local_knowledge_index/.gitkeep

@@ -1,23 +1,34 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import json
-import os
 import pickle
 import re
+import threading
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Iterable, Sequence
+from uuid import NAMESPACE_URL, uuid5
 
 import numpy as np
+
+try:
+    from ..util import choose_model_device, config, model_resource_lock
+except ImportError:
+    from backend.util import choose_model_device, config, model_resource_lock
 from rank_bm25 import BM25Okapi
 from sentence_transformers import SentenceTransformer
 
 DOCUMENT_SUFFIXES = {".pdf", ".docx", ".doc"}
 TEXT_SUFFIXES = {".txt", ".md", ".markdown"}
 SUPPORTED_SUFFIXES = DOCUMENT_SUFFIXES | TEXT_SUFFIXES
-DEFAULT_EMBEDDING_MODEL_NAME = "BAAI/bge-m3"
+DEFAULT_EMBEDDING_MODEL_NAME = str(config.rag.embedding_model_name)
+_QDRANT_LOCKS: dict[str, threading.RLock] = {}
+_QDRANT_LOCKS_GUARD = threading.Lock()
+_INDEX_BUILD_LOCKS: dict[str, threading.RLock] = {}
+_INDEX_BUILD_LOCKS_GUARD = threading.Lock()
 
 
 @dataclass(slots=True)
@@ -27,7 +38,8 @@ class IndexBuildConfig:
     index_dir: Path
     chunks_path: Path
     bm25_path: Path
-    embeddings_path: Path
+    qdrant_path: Path
+    qdrant_collection: str
     embedding_model_path: str
     chunk_size: int = 900
     sentence_overlap: int = 1
@@ -55,23 +67,57 @@ def infer_project_root() -> Path:
 
 def get_index_build_config(knowledge_base_path: str = "", index_dir: str = "", project_root: str = "", embedding_model_path: str = "") -> IndexBuildConfig:
     root = Path(project_root).expanduser().resolve() if project_root else infer_project_root()
-    data_dir = root / "data"
-    kb_path = Path(knowledge_base_path).expanduser().resolve() if knowledge_base_path else data_dir / "local_knowledge"
-    idx_dir = Path(index_dir).expanduser().resolve() if index_dir else data_dir / "local_knowledge_index"
-    local_bge = root / "models" / "bge-m3"
-    emb_path = embedding_model_path or os.getenv("EMBEDDING_MODEL_PATH") or (str(local_bge) if local_bge.exists() else DEFAULT_EMBEDDING_MODEL_NAME)
+    kb_path = Path(knowledge_base_path).expanduser().resolve() if knowledge_base_path else config.rag.path("knowledge_base_path")
+    idx_dir = Path(index_dir).expanduser().resolve() if index_dir else config.rag.path("index_dir")
+    local_bge = config.rag.path("embedding_model_path")
+    emb_path = embedding_model_path or (str(local_bge) if local_bge.exists() else DEFAULT_EMBEDDING_MODEL_NAME)
     return IndexBuildConfig(
         project_root=root,
         knowledge_base_path=kb_path,
         index_dir=idx_dir,
         chunks_path=idx_dir / "chunks.jsonl",
         bm25_path=idx_dir / "bm25.pkl",
-        embeddings_path=idx_dir / "embeddings.npy",
+        qdrant_path=idx_dir / "qdrant",
+        qdrant_collection=str(config.rag.qdrant_collection),
         embedding_model_path=emb_path,
-        chunk_size=int(os.getenv("RAG_CHUNK_SIZE", "900")),
-        sentence_overlap=max(0, int(os.getenv("RAG_SENTENCE_OVERLAP", "1"))),
-        min_chunk_chars=max(80, int(os.getenv("RAG_MIN_CHUNK_CHARS", "260"))),
+        chunk_size=int(config.rag.chunk_size),
+        sentence_overlap=max(0, int(config.rag.sentence_overlap)),
+        min_chunk_chars=max(80, int(config.rag.min_chunk_chars)),
     )
+
+
+def _qdrant_lock_for(qdrant_path: Path) -> threading.RLock:
+    """按 Qdrant 本地路径复用锁，避免并发 client 抢同一个 .lock 文件。"""
+    key = qdrant_path.expanduser().resolve().as_posix()
+    with _QDRANT_LOCKS_GUARD:
+        if key not in _QDRANT_LOCKS:
+            _QDRANT_LOCKS[key] = threading.RLock()
+        return _QDRANT_LOCKS[key]
+
+
+def _index_build_lock_for(index_dir: Path) -> threading.RLock:
+    """按索引目录串行重建，避免并发写入索引文件。"""
+    key = index_dir.expanduser().resolve().as_posix()
+    with _INDEX_BUILD_LOCKS_GUARD:
+        if key not in _INDEX_BUILD_LOCKS:
+            _INDEX_BUILD_LOCKS[key] = threading.RLock()
+        return _INDEX_BUILD_LOCKS[key]
+
+
+@contextmanager
+def qdrant_client_session(qdrant_path: Path):
+    """串行打开本地 Qdrant，并保证异常时也释放本地目录锁。"""
+    from qdrant_client import QdrantClient
+
+    resolved_path = qdrant_path.expanduser().resolve()
+    resolved_path.mkdir(parents=True, exist_ok=True)
+    lock = _qdrant_lock_for(resolved_path)
+    with lock:
+        client = QdrantClient(path=str(resolved_path))
+        try:
+            yield client
+        finally:
+            client.close()
 
 
 def _stable_id(text: str, n: int = 20) -> str:
@@ -104,9 +150,15 @@ def _tokenize(text: str) -> list[str]:
 
 def _write_jsonl(path: Path, rows: Iterable[dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8", errors="ignore") as handle:
-        for row in rows:
-            handle.write(json.dumps(_clean_json_value(row), ensure_ascii=True, default=str) + "\n")
+    tmp_path = path.with_name(f".{path.name}.{threading.get_ident()}.tmp")
+    try:
+        with tmp_path.open("w", encoding="utf-8", errors="ignore") as handle:
+            for row in rows:
+                handle.write(json.dumps(_clean_json_value(row), ensure_ascii=True, default=str) + "\n")
+        tmp_path.replace(path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink()
 
 
 def _iter_files(base_path: Path, files: list[str] | None = None) -> list[Path]:
@@ -189,19 +241,51 @@ def _chunk_text_by_recursive_sentences(text: str, max_chars: int, min_chars: int
     return [chunk for chunk in chunks if chunk]
 
 
-def _load_embedder(model_path: str) -> SentenceTransformer:
-    return SentenceTransformer(model_path)
+def _load_embedder(model_path: str, device: str) -> SentenceTransformer:
+    with model_resource_lock("bge_m3_index_load"):
+        return SentenceTransformer(model_path, device=device)
 
 
 def _encode(model: SentenceTransformer, texts: Sequence[str]) -> np.ndarray:
-    vectors = model.encode(list(texts), normalize_embeddings=True, show_progress_bar=False)
+    with model_resource_lock("bge_m3_index_encode"):
+        vectors = model.encode(list(texts), normalize_embeddings=True, show_progress_bar=False)
     return np.asarray(vectors, dtype=np.float32)
 
 
-def build_rag_index(knowledge_base_path: str = "", index_dir: str = "", files: list[str] | None = None, clean: bool = True, **_: Any) -> dict[str, Any]:
-    del clean
-    started_at = time.perf_counter()
-    config = get_index_build_config(knowledge_base_path, index_dir)
+def _write_qdrant_vectors(config: IndexBuildConfig, chunks: list[IndexChunk], embeddings: np.ndarray, clean: bool) -> int:
+    from qdrant_client import models
+
+    if len(chunks) != int(embeddings.shape[0]):
+        raise ValueError(f"chunk_count={len(chunks)} does not match vector_count={int(embeddings.shape[0])}.")
+    with qdrant_client_session(config.qdrant_path) as client:
+        collection_exists = client.collection_exists(collection_name=config.qdrant_collection)
+        if clean and collection_exists:
+            client.delete_collection(collection_name=config.qdrant_collection)
+            collection_exists = False
+        if not collection_exists:
+            client.create_collection(
+                collection_name=config.qdrant_collection,
+                vectors_config=models.VectorParams(size=int(embeddings.shape[1]), distance=models.Distance.COSINE),
+            )
+        points: list[Any] = []
+        for chunk, vector in zip(chunks, embeddings):
+            payload = chunk.to_json()
+            payload["vector_backend"] = "qdrant"
+            payload["embedding_model_path"] = config.embedding_model_path
+            payload["qdrant_collection"] = config.qdrant_collection
+            point_id = str(uuid5(NAMESPACE_URL, f"local-rag:{chunk.doc_id}:{chunk.chunk_id}"))
+            points.append(models.PointStruct(id=point_id, vector=[float(value) for value in vector], payload=payload))
+            if len(points) >= 256:
+                client.upsert(collection_name=config.qdrant_collection, points=points)
+                points = []
+        if points:
+            client.upsert(collection_name=config.qdrant_collection, points=points)
+        collection_info = client.get_collection(collection_name=config.qdrant_collection)
+        point_count = int(collection_info.points_count)
+    return point_count
+
+
+def _build_rag_index_locked(config: IndexBuildConfig, files: list[str] | None, clean: bool, started_at: float) -> dict[str, Any]:
     config.index_dir.mkdir(parents=True, exist_ok=True)
     paths = _iter_files(config.knowledge_base_path, files)
     if not paths:
@@ -236,12 +320,24 @@ def build_rag_index(knowledge_base_path: str = "", index_dir: str = "", files: l
 
     _write_jsonl(config.chunks_path, [chunk.to_json() for chunk in chunks])
     tokenized = [_tokenize(chunk.text) for chunk in chunks]
-    with config.bm25_path.open("wb") as handle:
-        pickle.dump({"chunk_ids": [chunk.chunk_id for chunk in chunks], "tokenized_corpus": tokenized, "bm25": BM25Okapi(tokenized)}, handle)
-    embeddings = _encode(_load_embedder(config.embedding_model_path), [chunk.text for chunk in chunks])
-    np.save(config.embeddings_path, embeddings)
+    tmp_bm25_path = config.bm25_path.with_name(f".{config.bm25_path.name}.{threading.get_ident()}.tmp")
+    try:
+        with tmp_bm25_path.open("wb") as handle:
+            pickle.dump({"chunk_ids": [chunk.chunk_id for chunk in chunks], "tokenized_corpus": tokenized, "bm25": BM25Okapi(tokenized)}, handle)
+        tmp_bm25_path.replace(config.bm25_path)
+    finally:
+        if tmp_bm25_path.exists():
+            tmp_bm25_path.unlink()
+    embeddings = _encode(_load_embedder(config.embedding_model_path, choose_model_device("bge_m3")), [chunk.text for chunk in chunks])
+    vector_count = _write_qdrant_vectors(config, chunks, embeddings, bool(clean))
+    legacy_embeddings_path = config.index_dir / "embeddings.npy"
+    if legacy_embeddings_path.exists():
+        legacy_embeddings_path.unlink()
     meta = {
         "embedding_model_path": config.embedding_model_path,
+        "vector_backend": "qdrant",
+        "qdrant_path": str(config.qdrant_path),
+        "qdrant_collection": config.qdrant_collection,
         "knowledge_base_path": str(config.knowledge_base_path),
         "index_dir": str(config.index_dir),
         "chunking": {
@@ -254,16 +350,33 @@ def build_rag_index(knowledge_base_path: str = "", index_dir: str = "", files: l
         "skipped_sources": skipped_sources,
         "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
-    (config.index_dir / "meta.json").write_text(json.dumps(_clean_json_value(meta), ensure_ascii=False, indent=2), encoding="utf-8", errors="ignore")
+    meta_path = config.index_dir / "meta.json"
+    tmp_meta_path = meta_path.with_name(f".{meta_path.name}.{threading.get_ident()}.tmp")
+    try:
+        tmp_meta_path.write_text(json.dumps(_clean_json_value(meta), ensure_ascii=False, indent=2), encoding="utf-8", errors="ignore")
+        tmp_meta_path.replace(meta_path)
+    finally:
+        if tmp_meta_path.exists():
+            tmp_meta_path.unlink()
     return {
         "status": "ok",
         "chunk_count": len(chunks),
-        "vector_count": int(embeddings.shape[0]),
+        "vector_count": vector_count,
+        "vector_backend": "qdrant",
+        "qdrant_path": str(config.qdrant_path),
+        "qdrant_collection": config.qdrant_collection,
         "index_dir": str(config.index_dir),
         "chunking_strategy": "recursive_sentence",
         "skipped_sources": skipped_sources,
         "metrics": {"tool_ms": round((time.perf_counter() - started_at) * 1000, 2)},
     }
+
+
+def build_rag_index(knowledge_base_path: str = "", index_dir: str = "", files: list[str] | None = None, clean: bool = True, **_: Any) -> dict[str, Any]:
+    started_at = time.perf_counter()
+    config = get_index_build_config(knowledge_base_path, index_dir)
+    with _index_build_lock_for(config.index_dir):
+        return _build_rag_index_locked(config, files, bool(clean), started_at)
 
 
 def main() -> int:

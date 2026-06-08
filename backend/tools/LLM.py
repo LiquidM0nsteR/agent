@@ -1,202 +1,90 @@
-# backend/tools/LLM.py
 from __future__ import annotations
 
-import asyncio
-from dataclasses import asdict, dataclass
+import os
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Sequence
+from typing import Any
 
-from openai import OpenAI
+from langchain_openai import ChatOpenAI
 
-from .. import config as C
+from ..util import config as app_config
 
-
-DEFAULT_LLM_INSTANCE_COUNT = C.AGENT_LLM_INSTANCE_COUNT
-DEFAULT_MODEL_PATH = C.VLLM_MODEL_PATH
+DEFAULT_LLM_INSTANCE_COUNT = int(app_config.llm.instance_count)
 
 
-@dataclass(slots=True)
-class GenerationConfig:
-    max_new_tokens: int = C.VLLM_MAX_NEW_TOKENS
-    temperature: float = C.VLLM_TEMPERATURE
-    top_p: float = C.VLLM_TOP_P
-    top_k: int = C.VLLM_TOP_K
-    repetition_penalty: float = C.VLLM_REPETITION_PENALTY
-    do_sample: bool = C.VLLM_DO_SAMPLE
-
-
-@dataclass(slots=True)
-class LLMResponse:
-    text: str
+@dataclass(frozen=True, slots=True)
+class LLMConfig:
+    api_key: str
+    base_url: str
     model: str
-    usage: dict[str, Any]
-    finish_reason: str = ""
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
 
 
-def _client(timeout: float | None = None, max_retries: int = 2) -> OpenAI:
-    return OpenAI(
-        base_url=C.VLLM_BASE_URL,
-        api_key=C.VLLM_API_KEY,
-        timeout=C.VLLM_TIMEOUT if timeout is None else timeout,
-        max_retries=max_retries,
-    )
+def load_env_file(path: str | Path | None = None) -> None:
+    project_root = Path(__file__).resolve().parents[2]
+    env_path = Path(path).expanduser() if path else project_root / ".env"
+    if not env_path.exists():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = value
 
 
-def _normalize_image(image: str | Path | Any) -> dict[str, Any]:
-    if not isinstance(image, (str, Path)):
-        return image
-    value = str(image)
-    if value.startswith(("http://", "https://", "data:image", "file://")):
-        return {"type": "image_url", "image_url": {"url": value}}
-    return {"type": "image_url", "image_url": {"url": Path(value).expanduser().resolve().as_uri()}}
-
-
-def build_messages(
-    prompt: str,
-    images: Sequence[str | Path | Any] | None = None,
-    system_prompt: str | None = None,
-) -> list[dict[str, Any]]:
-    messages: list[dict[str, Any]] = []
-    if system_prompt:
-        messages.append({"role": "system", "content": system_prompt})
-    if images:
-        content: list[Any] = [_normalize_image(image) for image in images]
-        content.append({"type": "text", "text": prompt})
-        messages.append({"role": "user", "content": content})
-    else:
-        messages.append({"role": "user", "content": prompt})
-    return messages
-
-
-def _generation_kwargs(config: GenerationConfig | None, extra: dict[str, Any]) -> dict[str, Any]:
-    cfg = config or GenerationConfig()
-    extra_body = {"top_k": cfg.top_k, "repetition_penalty": cfg.repetition_penalty}
-    extra_body.update(dict(extra.pop("extra_body", {}) or {}))
-    kwargs: dict[str, Any] = {
-        "max_tokens": cfg.max_new_tokens,
-        "temperature": cfg.temperature if cfg.do_sample else 0,
-        "top_p": cfg.top_p,
-        "extra_body": extra_body,
+def get_llm_config(role: str = "default") -> LLMConfig:
+    load_env_file()
+    role_name = str(role or "default").lower()
+    model_by_role = {
+        "router": str(app_config.llm.router_model),
+        "analysis": str(app_config.llm.analysis_model),
+        "final": str(app_config.llm.final_model),
     }
-    kwargs.update(extra)
-    return kwargs
+    api_key = str(app_config.llm.api_key or app_config.llm.get("QWEN_API_KEY", ""))
+    base_url = str(app_config.llm.base_url or app_config.llm.get("QWEN_BASE_URL", ""))
+    model = model_by_role.get(role_name, "") or str(app_config.llm.model or app_config.llm.get("QWEN_MODEL", ""))
+    missing = []
+    if not api_key:
+        missing.append("QWEN_API_KEY")
+    if not base_url:
+        missing.append("QWEN_BASE_URL")
+    if not model:
+        missing.append("QWEN_MODEL")
+    if missing:
+        raise RuntimeError(f"Missing LLM configuration: {', '.join(missing)}")
+    return LLMConfig(api_key=api_key, base_url=base_url, model=model)
 
 
-def generate(
-    prompt: str | None = None,
+def get_chat_model(
+    role: str = "default",
     *,
-    messages: list[dict[str, Any]] | None = None,
-    images: Sequence[str | Path | Any] | None = None,
-    system_prompt: str | None = None,
-    gen_config: GenerationConfig | None = None,
-    model: str | None = None,
-    **kwargs: Any,
-) -> LLMResponse:
-    if messages is None:
-        if prompt is None:
-            raise ValueError("prompt 和 messages 不能同时为空。")
-        messages = build_messages(prompt, images=images, system_prompt=system_prompt)
-
-    completion = _client().chat.completions.create(
-        model=model or C.VLLM_MODEL,
-        messages=messages,
-        stream=False,
-        **_generation_kwargs(gen_config, kwargs),
-    )
-    choice = completion.choices[0]
-    usage = completion.usage.model_dump() if completion.usage else {}
-    return LLMResponse(
-        text=(choice.message.content or "").strip(),
-        model=completion.model,
-        usage=usage,
-        finish_reason=str(choice.finish_reason or ""),
+    temperature: float | None = None,
+    max_tokens: int | None = None,
+    extra_body: dict[str, Any] | None = None,
+    streaming: bool = False,
+) -> Any:
+    llm_config = get_llm_config(role)
+    use_streaming = bool(streaming)
+    return ChatOpenAI(
+        model=llm_config.model,
+        api_key=llm_config.api_key,
+        base_url=llm_config.base_url,
+        temperature=float(app_config.llm.default_temperature if temperature is None else temperature),
+        max_tokens=int(app_config.llm.default_max_tokens if max_tokens is None else max_tokens),
+        extra_body=dict(extra_body or {}),
+        streaming=use_streaming,
+        disable_streaming=not use_streaming,
+        stream_usage=use_streaming,
     )
 
 
-def stream_generate(
-    prompt: str | None = None,
-    *,
-    messages: list[dict[str, Any]] | None = None,
-    images: Sequence[str | Path | Any] | None = None,
-    system_prompt: str | None = None,
-    gen_config: GenerationConfig | None = None,
-    model: str | None = None,
-    **kwargs: Any,
-) -> Iterable[str]:
-    if messages is None:
-        if prompt is None:
-            raise ValueError("prompt 和 messages 不能同时为空。")
-        messages = build_messages(prompt, images=images, system_prompt=system_prompt)
-
-    stream = _client().chat.completions.create(
-        model=model or C.VLLM_MODEL,
-        messages=messages,
-        stream=True,
-        **_generation_kwargs(gen_config, kwargs),
-    )
-    for event in stream:
-        delta = event.choices[0].delta.content
-        if delta:
-            yield delta
-
-
-def chat(
-    prompt: str,
-    images: Sequence[str | Path | Any] | None = None,
-    system_prompt: str | None = None,
-    **kwargs: Any,
-) -> str:
-    return generate(prompt=prompt, images=images, system_prompt=system_prompt, **kwargs).text
-
-
-def chat_stream(
-    prompt: str,
-    images: Sequence[str | Path | Any] | None = None,
-    system_prompt: str | None = None,
-    **kwargs: Any,
-) -> Iterable[str]:
-    yield from stream_generate(prompt=prompt, images=images, system_prompt=system_prompt, **kwargs)
-
-
-async def achat(
-    prompt: str,
-    images: Sequence[str | Path | Any] | None = None,
-    system_prompt: str | None = None,
-    **kwargs: Any,
-) -> str:
-    return await asyncio.to_thread(chat, prompt, images=images, system_prompt=system_prompt, **kwargs)
-
-
-def initialize_llm_pool(instance_count: int = DEFAULT_LLM_INSTANCE_COUNT, **_: Any) -> int:
-    del instance_count
-    models = _client().models.list()
-    names = {item.id for item in models.data}
-    if C.VLLM_MODEL not in names:
-        raise RuntimeError(f"vLLM 服务中未找到模型 {C.VLLM_MODEL!r}，当前可用模型：{sorted(names)}")
-    probe_llm_completion()
-    return 1
-
-
-def probe_llm_completion(timeout_s: float | None = None) -> str:
-    completion = _client(timeout=timeout_s or C.VLLM_HEALTHCHECK_TIMEOUT, max_retries=0).chat.completions.create(
-        model=C.VLLM_MODEL,
-        messages=[{"role": "user", "content": "ping"}],
-        stream=False,
-        max_tokens=1,
-        temperature=0,
-        top_p=1.0,
-        extra_body={"top_k": 1, "repetition_penalty": 1.0},
-    )
-    choice = completion.choices[0]
-    return (choice.message.content or "").strip()
-
-
-def get_llm_pool_size() -> int:
-    return 1
-
-
-def reset_llm() -> None:
-    return None
+def initialize_llm_pool(instance_count: int = DEFAULT_LLM_INSTANCE_COUNT) -> int:
+    requested_instances = int(instance_count or 1)
+    if requested_instances < 1:
+        requested_instances = 1
+    llm_config = get_llm_config("default")
+    if not llm_config.model:
+        raise RuntimeError("QWEN_MODEL is required to initialize the LLM pool.")
+    return requested_instances

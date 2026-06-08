@@ -1,0 +1,36 @@
+{
+  "actual_distribution": {
+    "function_call": 100,
+    "general": 70,
+    "intent": 110,
+    "memory": 70,
+    "rag": 70,
+    "react_route": 80
+  },
+  "files": {
+    "eval_cases.jsonl": 70,
+    "literature_recall_cases.jsonl": 70,
+    "memory_cases.jsonl": 70,
+    "sc_analysis_cases.jsonl": 33,
+    "tool_call_cases.jsonl": 257
+  },
+  "generated_at": "2026-06-08 01:32:44",
+  "requested_distribution": {
+    "function_call": 100,
+    "general": 70,
+    "intent": 110,
+    "memory": 70,
+    "rag": 70,
+    "react_route": 80
+  },
+  "schema_adapter": {
+    "function_call": "tool_call/sc_analysis cases with target function and direct target parameters",
+    "general": "conversation cases in eval_cases.jsonl",
+    "intent": "tool_call cases with benchmark_category=intent",
+    "memory": "memory_cases.jsonl using the existing MemoryManager fixture schema",
+    "rag": "literature_recall_cases.jsonl using local_knowledge_index topics, gold chunks, docs, titles and keywords",
+    "react_route": "tool_call cases with expected_intent=mixed and multi-tool expectations"
+  },
+  "seed": 20260607,
+  "total_samples": 500
+}
