@@ -59,6 +59,8 @@ TOOL_ALIASES = {
     "scAnalysis": "sc_analysis",
 }
 FINAL_TOOL = "llm"
+# TTFT 只衡量主模型开始输出的延迟，调用这些工具会混入辅助模型或外部工具耗时。
+TTFT_EXCLUDED_TOOLS = {"rag", "rag_index", "web_search", "sc_analysis", "model_inference"}
 RAG_PIPELINE_FIELDS = {
     "bm25": "bm25_executed",
     "vector": "vector_executed",
@@ -2657,13 +2659,52 @@ def elapsed_ms(started_at: float) -> int:
     return int((time.perf_counter() - started_at) * 1000)
 
 
+def observed_tools_for_ttft(row: dict[str, Any], trace: dict[str, Any]) -> set[str]:
+    # 汇总实际执行过的工具，用于把 TTFT 限定为纯主模型输出场景。
+    raw_tools: list[Any] = []
+
+    def extend_tools(value: Any) -> None:
+        if isinstance(value, dict):
+            raw_tools.extend(value.keys())
+        elif isinstance(value, (list, tuple, set)):
+            raw_tools.extend(value)
+        elif isinstance(value, str) and value.strip():
+            raw_tools.append(value)
+
+    evaluation = row.get("evaluation") if isinstance(row.get("evaluation"), dict) else {}
+    actual = evaluation.get("actual") if isinstance(evaluation.get("actual"), dict) else {}
+    extend_tools(actual.get("tools"))
+    extend_tools(actual.get("route"))
+    extend_tools(actual.get("tool_order"))
+    extend_tools(trace.get("tools_called"))
+    extend_tools(trace.get("tool_order"))
+    action_inputs = trace.get("action_inputs") if isinstance(trace.get("action_inputs"), dict) else {}
+    extend_tools(action_inputs)
+    for key in ["rag", "web_search", "sc_analysis"]:
+        section = trace.get(key) if isinstance(trace.get(key), dict) else {}
+        if section.get("called"):
+            raw_tools.append(key)
+    normalized = set(normalize_target_tools(raw_tools, include_final=False))
+    return {tool for tool in normalized if tool and tool != FINAL_TOOL}
+
+
 def collect_performance_records(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
 
-    def append_record(case_id: str, category: str, trace: dict[str, Any]) -> None:
+    def append_record(case_id: str, category: str, row: dict[str, Any], trace: dict[str, Any]) -> None:
         performance = trace.get("performance") if isinstance(trace.get("performance"), dict) else {}
         if performance:
-            records.append({"id": case_id, "category": category, "performance": dict(performance)})
+            observed_tools = observed_tools_for_ttft(row, trace)
+            excluded_tools = sorted(observed_tools & TTFT_EXCLUDED_TOOLS)
+            records.append({
+                "id": case_id,
+                "category": category,
+                "benchmark_category": str(row.get("benchmark_category") or row.get("category") or ""),
+                "performance": dict(performance),
+                "observed_tools": sorted(observed_tools),
+                "ttft_eligible": not excluded_tools,
+                "ttft_excluded_tools": excluded_tools,
+            })
 
     for row in rows:
         case_id = str(row.get("id") or "")
@@ -2672,13 +2713,13 @@ def collect_performance_records(rows: list[dict[str, Any]]) -> list[dict[str, An
         if category == "concurrency":
             for request in row.get("evaluation", {}).get("request_results", []) or []:
                 request_trace = request.get("trace") if isinstance(request.get("trace"), dict) else {}
-                append_record(f"{case_id}:{request.get('id')}", category, request_trace)
+                append_record(f"{case_id}:{request.get('id')}", category, row, request_trace)
         elif category == "conversation":
             for index, turn_trace in enumerate(trace.get("turns") or [], start=1):
                 if isinstance(turn_trace, dict):
-                    append_record(f"{case_id}:turn_{index}", category, turn_trace)
+                    append_record(f"{case_id}:turn_{index}", category, row, turn_trace)
         else:
-            append_record(case_id, category, trace)
+            append_record(case_id, category, row, trace)
     return records
 
 
@@ -2701,11 +2742,27 @@ def aggregate_performance_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
     records = collect_performance_records(rows)
     performances = [record["performance"] for record in records]
     elapsed_values = [float(item.get("total_elapsed_ms", 0.0)) for item in performances]
-    ttft_values = [
-        float(item["time_to_first_token_ms"])
-        for item in performances
-        if isinstance(item.get("time_to_first_token_ms"), numbers.Real) and not isinstance(item.get("time_to_first_token_ms"), bool)
+    streamed_ttft_values = [
+        float(record["performance"]["time_to_first_token_ms"])
+        for record in records
+        if isinstance(record["performance"].get("time_to_first_token_ms"), numbers.Real)
+        and not isinstance(record["performance"].get("time_to_first_token_ms"), bool)
     ]
+    ttft_values = [
+        float(record["performance"]["time_to_first_token_ms"])
+        for record in records
+        if record.get("ttft_eligible")
+        and isinstance(record["performance"].get("time_to_first_token_ms"), numbers.Real)
+        and not isinstance(record["performance"].get("time_to_first_token_ms"), bool)
+    ]
+    ttft_excluded_counts: dict[str, int] = {}
+    for record in records:
+        performance = record["performance"]
+        has_ttft = isinstance(performance.get("time_to_first_token_ms"), numbers.Real) and not isinstance(performance.get("time_to_first_token_ms"), bool)
+        if not has_ttft or record.get("ttft_eligible"):
+            continue
+        for tool in record.get("ttft_excluded_tools") or ["unknown"]:
+            ttft_excluded_counts[str(tool)] = ttft_excluded_counts.get(str(tool), 0) + 1
     stream_tps_values = [
         float(item["stream_output_tokens_per_second"])
         for item in performances
@@ -2740,7 +2797,11 @@ def aggregate_performance_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
         token_sources[source] = token_sources.get(source, 0) + 1
     return {
         "measured_operation_count": len(records),
-        "streamed_operation_count": len(ttft_values),
+        "streamed_operation_count": len(streamed_ttft_values),
+        "time_to_first_token_case_count": len(ttft_values),
+        "time_to_first_token_excluded_operation_count": len(streamed_ttft_values) - len(ttft_values),
+        "time_to_first_token_excluded_tools": ttft_excluded_counts,
+        "time_to_first_token_filter": "仅统计未调用辅助工具或辅助模型的记录",
         "total_elapsed_ms_sum": total_elapsed_ms,
         "total_input_tokens": total_input_tokens,
         "total_output_tokens": total_output_tokens,
@@ -3236,6 +3297,9 @@ def write_summary_md(path: Path, summary: dict[str, Any], results: list[dict[str
         "| --- | ---: |",
         f"| avg TTFT ms | {fmt_float(ttft.get('avg'), 2)} |",
         f"| q95 TTFT ms | {fmt_float(ttft.get('p95'), 2)} |",
+        f"| TTFT sampled operations | {performance.get('time_to_first_token_case_count', 'N/A')} |",
+        f"| TTFT excluded operations | {performance.get('time_to_first_token_excluded_operation_count', 'N/A')} |",
+        f"| TTFT filter | {md_escape(performance.get('time_to_first_token_filter', 'N/A'))} |",
         f"| avg end-to-end latency ms | {fmt_float(elapsed.get('avg'), 2)} |",
         f"| output tokens/s | {fmt_float(performance.get('output_tokens_per_second'), 3)} |",
         f"| samples/s (sum-based) | {fmt_float(performance.get('samples_per_second'), 3)} |",

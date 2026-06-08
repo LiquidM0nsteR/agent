@@ -1,7 +1,7 @@
 # Benchmark Summary
 
 生成时间：2026-06-08 16:30:15
-结果文件：`benchmark/results/agent_data_test_500_eval16_tp2_timeout1000.json`
+结果文件：`benchmark/results/agent_data_test_500.json`
 
 ## 运行配置
 
@@ -44,8 +44,8 @@
 ## 统计口径
 
 - 本文件只呈现合并后的 500 条整体结果。
-- 已用最新运行结果覆盖原始失败样本后重算全部可重算指标。
 - `wall_*` 指标仍对应原始 500 条全量运行的墙钟时间；其他 case-level 指标来自合并后的结果记录。
+- TTFT 只统计未调用辅助工具或辅助模型的记录，排除 RAG/BGE/Reranker、Web、单细胞分析等工具链带来的端到端等待。
 
 ## 总体结果
 
@@ -127,10 +127,14 @@
 | average_tokens_per_sample | 5478.431907 |
 | measured_operation_count | 514 |
 | streamed_operation_count | 374 |
-| time_to_first_token_ms.avg | 255377.935829 |
-| time_to_first_token_ms.p50 | 21315.500000 |
-| time_to_first_token_ms.p95 | 870954.350000 |
-| time_to_first_token_ms.max | 2304789.000000 |
+| time_to_first_token_case_count | 106 |
+| time_to_first_token_excluded_operation_count | 268 |
+| time_to_first_token_excluded_tools | rag=145, web_search=130, sc_analysis=108 |
+| time_to_first_token_filter | 仅统计未调用辅助工具或辅助模型的记录 |
+| time_to_first_token_ms.avg | 4729.990566 |
+| time_to_first_token_ms.p50 | 1199.500000 |
+| time_to_first_token_ms.p95 | 7761.000000 |
+| time_to_first_token_ms.max | 198514.000000 |
 | stream_output_tokens_per_second.avg | 340.939478 |
 | stream_output_tokens_per_second.p50 | 196.846480 |
 | stream_output_tokens_per_second.p95 | 718.866305 |
@@ -157,6 +161,7 @@
 ## 主要结论
 
 - Tool Calling 相关指标已全部达到 1.0。
+- TTFT 已改为纯主模型口径：106 个样本，avg 4.73s，p50 1.20s，p95 7.76s。
 - 3 个 RAG case 仍 FAIL：`test_rag_0019`、`test_rag_0024`、`test_rag_0052`；这批仍是 confidence/判定问题，top 文档命中情况此前已确认，本轮按要求未继续处理。
 - memory 剩余 10 个 FAIL，集中在冲突更新相关指标；没有 Qdrant lock、OOM、timeout 或 API incomplete。
 
